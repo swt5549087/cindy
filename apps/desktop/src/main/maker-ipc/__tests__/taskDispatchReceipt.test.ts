@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createTaskDispatchReceipts, readTaskDispatchParent, stripTaskDispatchOrigin, taskDispatchInput, type TaskDispatchInput } from '../taskDispatchReceipt.js';
+import { INTERRUPTED_BACKGROUND_WORK_IDS, type AgentEvent } from '@cindy/maker-core';
+import { createTaskDispatchReceipts, deferTaskDispatchWhileBackgroundRuns, readTaskDispatchParent, stripTaskDispatchOrigin, taskDispatchInput, type TaskDispatchInput } from '../taskDispatchReceipt.js';
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue.js';
 
 // Unit regression: drive the host receipt service with the first input's persisted
@@ -22,6 +23,55 @@ function setup(parent = 'parent') {
 }
 
 describe('task dispatch status receipt', () => {
+  // Unit: a single tracked job outlives the input, then fails or loses its
+  // process. The foreground-only receipt did not wake the original parent again.
+  it.each([
+    [{ source: 'claude-code', type: 'agent_task_update', data: { taskId: 'job', status: 'failed' } }, 'failed'],
+    [{ source: 'claude-code', type: 'status', data: {}, [INTERRUPTED_BACKGROUND_WORK_IDS]: ['job'] }, 'interrupted'],
+    [{ source: 'antigravity', type: 'antigravity_tool_activity', data: { kind: 'command_exited', toolUseId: 'job', status: 'failed' } }, 'failed'],
+    [{ source: 'antigravity', type: 'antigravity_tool_activity', data: { kind: 'process_exited' } }, 'interrupted'],
+    [{ source: 'antigravity', type: 'tool_result_full', data: { toolUseId: 'job', isError: false } }, 'finished'],
+  ] as const)('routes %j to the original dispatch parent as %s', async (event, status) => {
+    const { input, service, deliver, readTask } = setup();
+    let observe!: (event: AgentEvent) => void;
+    const off = vi.fn();
+    const offStatus = vi.fn();
+    const finish = deferTaskDispatchWhileBackgroundRuns({
+      agentKind: event.source,
+      onEvent: listener => { observe = listener; return off; },
+      onStatusChange: () => offStatus,
+    }, { ids: ['job'] }, service.capture('child', input)!);
+    const result = finish({ status: 'finished', assistantId: 'reply' });
+    // A subsequent input must not replace the original worker-to-parent binding.
+    service.capture('child', { ...input!, clientId: 'later-dispatch' });
+    observe({ source: event.source, type: 'tool_result_full', data: { toolUseId: 'unrelated', isError: true } });
+    await Promise.resolve();
+    expect(deliver).not.toHaveBeenCalled();
+    observe(event);
+    await result;
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      parentSessionId: 'parent',
+      message: expect.stringContaining(`status: ${status}\nsummary:`),
+    }));
+    expect(readTask).toHaveBeenCalledWith('child', input, undefined);
+    expect(off).toHaveBeenCalledOnce();
+    expect(offStatus).toHaveBeenCalledOnce();
+  });
+
+  // Unit: an ACP timer need not emit a terminal. Its waiting receipt must
+  // leave the same dispatch eligible for one later terminal with a distinct ID.
+  it('delivers a timer waiting receipt once before its interruption', async () => {
+    const { input, service, deliver } = setup();
+    const finish = service.capture('child', input)!;
+    await Promise.all([finish({ status: 'waiting' }), finish({ status: 'waiting' })]);
+    await finish({ status: 'interrupted' });
+    const receipts = deliver.mock.calls as unknown as [{ clientId: string; message: string }][];
+    expect(receipts.map(([receipt]) => receipt.message.split('\n').at(-1))).toEqual([
+      'status: waiting', 'status: interrupted',
+    ]);
+    expect(new Set(receipts.map(([receipt]) => receipt.clientId)).size).toBe(2);
+  });
+
   it.each(['parent', 'windows::parent'])('reports the exact turn to its persisted parent %s once', async parent => {
     const { input, service, deliver } = setup(parent);
     const finish = service.capture('child', input)!;

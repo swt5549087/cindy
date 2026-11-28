@@ -5,7 +5,7 @@ import { BaseAgent, AgentStartupStoppedError, TASK_SYSTEM_PROMPT, type AgentDeps
 import type { AuthState, Effort, PermissionMode, UserMessage } from '../../types/common.js';
 import type { Capabilities } from '../../types/capabilities.js';
 import type { AgentEvent, AntigravityCommandExit, AntigravityToolActivity, InteractionResolver, UsageSnapshot } from '../../types/events.js';
-import { ANTIGRAVITY_NATIVE_TOOL_NAME } from '../../types/events.js';
+import { ANTIGRAVITY_NATIVE_TOOL_NAME, PENDING_BACKGROUND_WORK } from '../../types/events.js';
 import { createAsyncQueue } from '../shared/async-queue.js';
 import { AcpSubscriptionSession, type AcpDiscoveredModel } from './subscription-session.js';
 import { record, type AcpRecord, type AcpResponse, type AcpTransport } from './client.js';
@@ -58,6 +58,7 @@ interface OpenAntigravityTool {
   status?: AcpToolCallStatus;
   outputHash?: string;
   nativeCommand?: true;
+  nativeSchedule?: true;
   daemon?: true;
   nativeExitTaskId?: string;
 }
@@ -403,10 +404,19 @@ export class AntigravityAgent extends BaseAgent {
       commandWake.pending.add(toolUseId);
     };
     const emit = (type: AgentEvent['type'], data: unknown, background = false, nativeToolName?: string) => {
+      const pending = type === 'done'
+        ? Array.from(openTools).filter(([, call]) => call.background && !call.daemon && !call.nativeExitTaskId)
+        : [];
       queue.push({
         type, data, source: 'antigravity',
         ...(background ? { turnScope: 'background' as const } : {}),
         ...(nativeToolName ? { [ANTIGRAVITY_NATIVE_TOOL_NAME]: nativeToolName } : {}),
+        ...(pending.length ? {
+          [PENDING_BACKGROUND_WORK]: {
+            ids: pending.map(([id]) => id),
+            hasNativeSchedule: pending.some(([, call]) => call.nativeSchedule),
+          },
+        } : {}),
       });
     };
     const emitToolActivity = (activity: AntigravityToolActivity) => emit('antigravity_tool_activity', activity, true);
@@ -537,6 +547,7 @@ export class AntigravityAgent extends BaseAgent {
             emit('tool_use', { toolUseId, ...parseMessageToolUse({ role: 'tool_use', toolUseId, content }) }, background, tool.name);
           }
           if (tool.name === 'run_command') call.nativeCommand = true;
+          if (tool.name === 'schedule' || (!tool.name && tool.title === 'Run schedule')) call.nativeSchedule = true;
           const input = record(tool.rawInput);
           if (input.is_daemon === true || input.IsDaemon === true) {
             call.daemon = true;
@@ -588,8 +599,8 @@ export class AntigravityAgent extends BaseAgent {
         stopCommandWatch();
         try { owner.dispose?.(); } finally {
           flushBackgroundText();
-          if (closed || finishToolCards) interruptOpenTools();
           emitToolActivity({ kind: 'process_exited' });
+          if (closed || finishToolCards) interruptOpenTools();
           if (closed) queue.end();
         }
       };
@@ -785,6 +796,9 @@ export class AntigravityAgent extends BaseAgent {
       id: scope + id, agentKind: 'antigravity', get model() { return session.currentModel ?? opts.model; },
       setInteractionResolver(next) { resolver = next; }, events: () => queue,
       isTurnRunning: () => active,
+      // ACP can report individual tool calls and exits, but cannot prove that
+      // no native timer or detached child is still owned by this process.
+      hasUnverifiableBackgroundWork: () => true,
       hasPendingHostOperation: () => control !== undefined,
       countPendingWakeContinuations: () => commandWake && Date.now() < commandWake.deadline ? 1 : 0,
       cancelPendingBackgroundWake,

@@ -62,10 +62,11 @@ const receipt = {
 // The receipt must match the session and sender step, independent of its output.
 it('recognizes native finishes and cancellations only for the bound tool call', () => {
   const result = { taskId, toolUseId: 'call-1' };
-  expect(parseAntigravityCommandExit(receipt, nativeConversation, receiptFilename)).toEqual(result);
+  // The earlier exit-only receipt lost the nonzero code when the header said "finished".
+  expect(parseAntigravityCommandExit(receipt, nativeConversation, receiptFilename)).toEqual({ ...result, status: 'failed' });
   expect(parseAntigravityCommandExit({
     ...receipt, content: `Task id "${taskId}" was canceled with result:\nCanceled.`,
-  }, nativeConversation, receiptFilename)).toEqual(result);
+  }, nativeConversation, receiptFilename)).toEqual({ ...result, status: 'stopped' });
   expect(parseAntigravityCommandExit({
     ...receipt, sender: `${nativeConversation}/task-13`,
   }, nativeConversation, receiptFilename)).toBeUndefined();
@@ -89,7 +90,7 @@ it('observes the first exit when the native conversation creates its mailbox', a
     const pending = path.join(mailbox, `${receiptFilename}.tmp`);
     await fs.promises.writeFile(pending, JSON.stringify(receipt));
     await fs.promises.rename(pending, path.join(mailbox, receiptFilename));
-    await expect(observed).resolves.toEqual({ taskId, toolUseId: 'call-1' });
+    await expect(observed).resolves.toEqual({ taskId, toolUseId: 'call-1', status: 'failed' });
   } finally {
     stop();
     await fs.promises.rm(root, { recursive: true, force: true });

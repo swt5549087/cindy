@@ -108,7 +108,7 @@ import type {
   ForkSdkSessionOptions,
   ForkSdkSessionResult,
 } from '../../types/events.js';
-import { isTerminalAgentErrorEvent } from '../../types/events.js';
+import { INTERRUPTED_BACKGROUND_WORK_IDS, isTerminalAgentErrorEvent, PENDING_BACKGROUND_WORK } from '../../types/events.js';
 import type { UserMessage } from '../../types/common.js';
 import {
   capabilitySelectionAddedByPlanEdit,
@@ -4985,6 +4985,14 @@ export class ClaudeCodeAgent extends BaseAgent {
         waitingForBashExit?: true;
       }
     >();
+    const retireBackgroundTasks = (): void => {
+      if (runningBackgroundTasks.size === 0) return;
+      eventQueue.push({
+        type: 'status', source: 'claude-code', turnScope: 'background', data: {},
+        [INTERRUPTED_BACKGROUND_WORK_IDS]: [...runningBackgroundTasks.keys()],
+      });
+      runningBackgroundTasks.clear();
+    };
     // A Bash notification queues native follow-up even though Bash never owns a
     // product-turn claim. Keep its follow-up visible to idle recyclers through
     // native execution and delivery; do not block send/steer or make Stop kill a running service.
@@ -5544,6 +5552,11 @@ export class ClaudeCodeAgent extends BaseAgent {
       }
     };
     const pushForwardedEvent = (event: AgentEvent): boolean => {
+      if (event.type === 'done') {
+        const ids = Array.from(runningBackgroundTasks)
+          .filter(([, task]) => task.commandKind !== 'service').map(([id]) => id);
+        if (ids.length) event[PENDING_BACKGROUND_WORK] = { ids };
+      }
       const accepted = eventQueue.push(event);
       if (!accepted) releaseEventAccounting(event);
       return accepted;
@@ -6012,7 +6025,7 @@ export class ClaudeCodeAgent extends BaseAgent {
       discardActiveContinuation('query_replaced');
       // q 换代 = 旧 CLI 子进程已死,其后台任务全部随之终止 —— 清表防 stale 条目
       // 让下次 abort 对不存在的任务空发 stopTask。
-      runningBackgroundTasks.clear();
+      retireBackgroundTasks();
       clearPendingBashContinuations();
       terminalBackgroundTaskIds.clear();
       void (async () => {
@@ -7544,7 +7557,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           // SDK 退出前有极窄残留窗口,由下次 q 换代清表兜底),后台任务随之终止,清表即可。
           const cancelledContinuation = cancelActiveContinuation('bridge_aborted');
           if (!cancelledContinuation) settleActiveContinuation('bridge_aborted');
-          runningBackgroundTasks.clear();
+          retireBackgroundTasks();
           clearPendingBashContinuations();
           terminalBackgroundTaskIds.clear();
           turnInFlight = false;
@@ -7682,7 +7695,7 @@ export class ClaudeCodeAgent extends BaseAgent {
               log.warn('user_stop cancellation: inputQueue.end threw', { error: String(e) });
             }
             recordCanceledQueryClose(cancelledQuery, 'user_stop cancellation');
-            runningBackgroundTasks.clear();
+            retireBackgroundTasks();
             clearPendingBashContinuations();
             terminalBackgroundTaskIds.clear();
             // main 上 #2151 已给 interrupt 成功分支挂了同一守卫; 本 PR 的差异是
@@ -7723,7 +7736,7 @@ export class ClaudeCodeAgent extends BaseAgent {
               log.warn('user_stop cancellation: inputQueue.end threw', { error: String(ee) });
             }
             recordCanceledQueryClose(q, 'user_stop interrupt timeout');
-            runningBackgroundTasks.clear();
+            retireBackgroundTasks();
             clearPendingBashContinuations();
             terminalBackgroundTaskIds.clear();
             // accept 阶段同上——终态与清理归 send 自己(query 已被关闭, send 的
@@ -8508,7 +8521,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           turnInFlight = false;
           // close 会连 CLI 子进程一起杀,后台任务(含后台命令)随之终止:与其它 close 路径同口径立即清表。
           // 不等下次 send 换 Query 时清,否则宿主在这段空窗里读到的快照仍带着已死的任务。
-          runningBackgroundTasks.clear();
+          retireBackgroundTasks();
           clearPendingBashContinuations();
           terminalBackgroundTaskIds.clear();
           // bridge counter 兜底: rewind idle 时应该已经归零, 但如果上一轮 bridge 中途异常

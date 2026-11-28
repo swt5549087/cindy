@@ -3,7 +3,7 @@ import { botLearningTracker } from '../botLearningTracker.js';
 import { learningTurnIdentity } from '../botLearningFeedback.js';
 import { beginQuietScheduledOutput } from '../../scheduler-host/silent-output.js';
 import type { TurnUsageContext } from '../turnUsageContext.js';
-import { Session, type AgentEvent, type AgentSessionHandle } from '@cindy/maker-core';
+import { PENDING_BACKGROUND_WORK, Session, type AgentEvent, type AgentSessionHandle } from '@cindy/maker-core';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { createDrizzleProxy } from '../../localDb/client/drizzleProxy.js';
@@ -998,6 +998,28 @@ describe('production Session event pipeline', () => {
     if (status) expect(finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status }));
     else expect(finish).not.toHaveBeenCalled();
     await h.dispose();
+  });
+
+  // Unit: a foreground reply with one open native tool used to settle the
+  // parent receipt immediately. Closing the real Session must wake that parent.
+  it('does not finish the dispatched task while its runtime still owns background work', async () => {
+    const h = harness(undefined, 'antigravity');
+    const finish = vi.fn(async () => {});
+    h.deps.agentInputCoordinatorHolder.getActiveInputClientId.mockReturnValue('accepted-handoff');
+    handleSessionEvent({
+      ...h.dependencies,
+      captureTaskDispatchFinish: () => finish,
+      onSuccessfulProductTurn: async (_id, owner) => owner?.finishTaskDispatch?.(),
+    }, h.session, event('done', { status: 'completed', result: 'Started the timer' }, {
+      source: 'antigravity', sessionTurnGeneration: 0, [PENDING_BACKGROUND_WORK]: { ids: ['timer'], hasNativeSchedule: true },
+    }));
+    await microtasks();
+    expect(finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'waiting' }));
+    await h.dispose();
+    expect(finish).toHaveBeenNthCalledWith(2, {
+      status: 'interrupted',
+      text: 'The task runtime exited or restarted before its background work completed.',
+    });
   });
 
   // #6671 persisted product regression (unit): existing hold tests checked error

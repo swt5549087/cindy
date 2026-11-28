@@ -5,7 +5,7 @@ import type { DbClient } from '../localDb/client/DbClient.js';
 export type IdleClaudeSession = Pick<Session, 'id' | 'agentKind' | 'remoteHostId' | 'agentDeviceId' | 'sdkSessionId'
   | 'getStatus' | 'getTurnGeneration' | 'isTurnRunning' | 'listBackgroundTasks'
   | 'countPendingWakeContinuations' | 'manageAsyncUserQuestions' | 'onEvent' | 'closeIfIdle' | 'close'>
-  & Partial<Pick<Session, 'hasLiveBackgroundWork' | 'canResumeAfterClose'>>;
+  & Partial<Pick<Session, 'hasLiveBackgroundWork' | 'hasUnverifiableBackgroundWork' | 'canResumeAfterClose'>>;
 /** Default for ordinary local Codex tasks, including scheduled tasks. */
 export const DEFAULT_CODEX_IDLE_RELEASE_MINUTES = 15;
 export const DEFAULT_ANTIGRAVITY_IDLE_RELEASE_MINUTES = 15;
@@ -103,6 +103,7 @@ export function createClaudeIdleReleaseWatcher(deps: ClaudeIdleReleaseDeps) {
     (session.getStatus() !== 'active' && !(retryFailedClose && session.getStatus() === 'error'))
     || !session.sdkSessionId || session.sdkSessionId === '<pending>' || session.isTurnRunning() || session.listBackgroundTasks().length > 0
     || session.countPendingWakeContinuations() > 0 || session.canResumeAfterClose?.() === false
+    || session.hasUnverifiableBackgroundWork?.() === true
     || deps.isHostBusy(session.id);
   // Session.close expires these cards. Unlike synchronous questions, async
   // questions deliberately do not hold a product turn or a host interaction lock.

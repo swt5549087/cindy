@@ -24,7 +24,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentDeps, AgentSessionHandle } from '../../base-agent.js';
 import { ASYNC_QUESTION_ANSWER } from '../../base-agent.js';
 import type { AuthAdapter } from '../../../interfaces/auth-adapter.js';
-import type { AgentEvent } from '../../../types/events.js';
+import { INTERRUPTED_BACKGROUND_WORK_IDS, PENDING_BACKGROUND_WORK, type AgentEvent } from '../../../types/events.js';
 import type { Logger } from '../../../interfaces/logger.js';
 import type { ModelDescriptor } from '../../../types/capabilities.js';
 
@@ -2390,6 +2390,13 @@ describe('ClaudeCodeAgent abort stops background wake tasks', () => {
     expect(
       kindByTask(taskEvents(events).map((event) => event.data as { taskId: string; backgroundCommandKind?: string })),
     ).toEqual(expected);
+    // Unit: foreground done used to omit the background work still required by
+    // the original request. A long-lived preview service must not delay it.
+    stream.emit(turnResult('tests started'));
+    await waitFor(() => events.some(event => event.type === 'done'), 'foreground done');
+    expect(events.find(event => event.type === 'done')?.[PENDING_BACKGROUND_WORK]).toEqual({
+      ids: ['bash-tests', 'bash-unknown'],
+    });
 
     stream.end();
     await handle.close().catch(() => undefined);
@@ -2410,6 +2417,10 @@ describe('ClaudeCodeAgent abort stops background wake tasks', () => {
     await handle.commitRewindFiles?.('user-uuid-1', 'assistant-uuid-1');
     expect(fakeQueries[0]?.close).toHaveBeenCalledTimes(1);
     expect(handle.listBackgroundTasks?.()).toEqual([]);
+    // Unit: clearing the snapshot used to leave a parent receipt waiting
+    // silently because rewind does not close the owning Session.
+    await waitFor(() => events.some(event => event[INTERRUPTED_BACKGROUND_WORK_IDS]), 'background interruption');
+    expect(events.find(event => event[INTERRUPTED_BACKGROUND_WORK_IDS])?.[INTERRUPTED_BACKGROUND_WORK_IDS]).toEqual(['bash-1']);
 
     stream.end();
     await handle.close().catch(() => undefined);

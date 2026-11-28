@@ -1621,6 +1621,10 @@ export class Session {
     }
   }
 
+  hasUnverifiableBackgroundWork(): boolean {
+    return this.handle.hasUnverifiableBackgroundWork?.() === true;
+  }
+
   /**
    * Pending native follow-ups, including bounded background Bash completion
    * retention. This read-only probe does not claim or extend a product turn.
@@ -1779,7 +1783,8 @@ export class Session {
       return false;
     }
     try {
-      if (this.listBackgroundTasks().length > 0 || this.countPendingWakeContinuations() > 0) {
+      if (this.hasUnverifiableBackgroundWork() || this.listBackgroundTasks().length > 0
+        || this.countPendingWakeContinuations() > 0) {
         return false;
       }
     } catch {

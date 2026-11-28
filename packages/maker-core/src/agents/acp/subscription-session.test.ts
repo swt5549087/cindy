@@ -16,7 +16,7 @@ import { TASK_SYSTEM_PROMPT } from '../base-agent.js';
 import { AcpSubscriptionSession } from './subscription-session.js';
 import { personalSubscriptionEnv } from './transport.js';
 import type { AcpTransport, AcpRecord } from './client.js';
-import { ANTIGRAVITY_NATIVE_TOOL_NAME, type AntigravityCommandExit } from '../../types/events.js';
+import { ANTIGRAVITY_NATIVE_TOOL_NAME, PENDING_BACKGROUND_WORK, type AntigravityCommandExit } from '../../types/events.js';
 function setup(authFails = false, holdPrompt = false, version?: string, protocolVersion = 1, imageCapability = false) {
   const sent: AcpRecord[] = []; const received = new Set<(line: string) => void>();
   const closeListeners = new Set<() => void>();
@@ -221,14 +221,15 @@ describe('AntigravityAgent native Cindy contract', () => {
     expect((await events.next()).value).toMatchObject({ type: 'tool_use', turnScope: 'background' });
     await handle.setPermissionMode!('bypassPermissions');
     // Unit: process replacement used to silently forget an open ID, leaving its published tool active.
+    // Publish the exit first so observers classify the following card cleanup as interrupted work.
+    expect((await events.next()).value).toMatchObject({
+      type: 'antigravity_tool_activity', data: { kind: 'process_exited' },
+    });
     expect((await events.next()).value).toMatchObject({
       type: 'tool_result_full', turnScope: 'background', data: { toolUseId: 'old-process-tool', isError: true },
     });
     expect((await events.next()).value).toMatchObject({
       type: 'tool_result', turnScope: 'background', data: { toolUseIds: ['old-process-tool'], summary: 'failed' },
-    });
-    expect((await events.next()).value).toMatchObject({
-      type: 'antigravity_tool_activity', data: { kind: 'process_exited' },
     });
     expect(connect).toHaveBeenLastCalledWith('/workspace', expect.objectContaining({ permissionMode: 'bypassPermissions', resumeSessionId: 'native-1' }));
     expect(second.sent.find(x => x.method === 'session/load')?.params).toMatchObject({ sessionId: 'native-1' });
@@ -341,7 +342,12 @@ describe('AntigravityAgent native Cindy contract', () => {
       expect((await events.next()).value).toMatchObject({
         type: 'tool_use', [ANTIGRAVITY_NATIVE_TOOL_NAME]: 'schedule', data: { toolName: 'Run schedule' },
       });
-      expect((await events.next()).value).toMatchObject({ type: 'done', data: { status: 'completed' } });
+      // The receipt needs the provider's snapshot even when the next ACP frame
+      // already closed the timer before the host consumes done.
+      expect((await events.next()).value).toMatchObject({
+        type: 'done', data: { status: 'completed' },
+        [PENDING_BACKGROUND_WORK]: { ids: ['background-tool'], hasNativeSchedule: true },
+      });
       expect((await events.next()).value).toMatchObject({ type: 'tool_result_full', turnScope: 'background' });
       expect((await events.next()).value).toMatchObject({ type: 'tool_result', turnScope: 'background' });
       expect((await events.next()).value).toMatchObject({
@@ -352,6 +358,7 @@ describe('AntigravityAgent native Cindy contract', () => {
       expect((await events.next()).value).toMatchObject({ type: 'text', turnScope: 'background', data: { text: 'Work finished.', isFinal: true, isFullText: true } });
       expect(h.sent.filter(x => x.method === 'session/prompt')).toHaveLength(1);
       expect(handle.isTurnRunning?.()).toBe(false);
+      expect(handle.hasUnverifiableBackgroundWork?.()).toBe(true);
       await handle.abort();
       expect(h.sent.at(-1)).toMatchObject({ method: 'session/cancel', params: { sessionId: 'native-1' } });
     } finally {

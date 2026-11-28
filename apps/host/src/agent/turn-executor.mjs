@@ -55,6 +55,7 @@ import { isForegroundRunningStatus, noteAutoResumeProgress, noteForegroundTurnSt
   settleAutoResumeAttemptOnTerminalError } from '../../../desktop/src/main/maker-ipc/sessionEventAutoResumeSteps.ts';
 import { applySessionRuntimeOverrideForStart } from '../../../desktop/src/main/maker-ipc/sessionRuntimeControl.ts';
 import { isSuccessfulAssistantReplyDoneData } from '../../../desktop/src/main/cindy-brain/assistantReplyHook.ts';
+import { INTERRUPTED_BACKGROUND_WORK_IDS } from '@cindy/maker-core';
 
 const makerKind = kind => kind === 'cc' ? 'claude-code' : kind;
 const dbKind = kind => kind === 'claude-code' ? 'cc' : kind;
@@ -549,6 +550,7 @@ export function createTurnExecutor(deps) {
     // Plan change is saved for.
     const ownerDb = deps.getOwner?.() ?? null;
     const unsubscribe = session.onEvent(event => {
+      if (event[INTERRUPTED_BACKGROUND_WORK_IDS]) return;
       // As the desktop's emitWiredSessionEvent: a Plan mode the runtime changed itself is saved (behind
       // the task's permission queue, only while the owner, this binding and the runtime's value hold), in
       // or out of a turn, and is not delivered as a turn event.

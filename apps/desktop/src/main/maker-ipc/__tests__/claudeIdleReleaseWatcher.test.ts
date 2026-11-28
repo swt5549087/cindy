@@ -178,6 +178,21 @@ describe('ordinary Claude idle runtime release', () => {
 });
 
 describe('ordinary Antigravity idle runtime release', () => {
+  // Unit: a quiet partner with an empty snapshot can still have a native timer.
+  // The existing busy cases all have a positive signal from the runtime or host.
+  it('keeps an Antigravity runtime when the provider cannot prove it is idle', async () => {
+    const f = fixture('antigravity');
+    f.session.hasUnverifiableBackgroundWork = () => true;
+    f.deps.withLock = vi.fn(f.deps.withLock);
+    try {
+      await aged(f);
+      f.advance(60);
+      await f.watcher.scanNow();
+      expect(f.deps.withLock).not.toHaveBeenCalled();
+      expect(f.deps.close).not.toHaveBeenCalled();
+    } finally { f.watcher.stop(); }
+  });
+
   // Unit: c48bc9ec75 gives the native wake priority over idle cleanup. The
   // watcher must leave the send lock free after 15 minutes with work outstanding.
   // Existing Claude busy tests only assert that teardown is skipped inside the lock.

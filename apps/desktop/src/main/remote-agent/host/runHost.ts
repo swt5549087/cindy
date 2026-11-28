@@ -66,7 +66,7 @@ import {
   type RemoteAgentReverseRequest,
   type RemoteAgentTeardownReason,
 } from '@cindy/device-link';
-import { AgentNotAuthenticatedError, AgentStartupStoppedError, TurnDispatchRejectedError, type AgentEvent, type AgentSessionHandle, type SendOptions, type DeviceHostedLinkActivity, type InteractionRequest, type ForkSdkSessionOptions, type ForkSdkSessionResult } from '@cindy/maker-core';
+import { AgentNotAuthenticatedError, AgentStartupStoppedError, INTERRUPTED_BACKGROUND_WORK_IDS, TurnDispatchRejectedError, type AgentEvent, type AgentSessionHandle, type SendOptions, type DeviceHostedLinkActivity, type InteractionRequest, type ForkSdkSessionOptions, type ForkSdkSessionResult } from '@cindy/maker-core';
 
 import { EXEC_SERVER_WS_PATH } from '../controller/execServerRelay';
 import { RemoteAgentRemoteError, RemoteAgentRunClient, type RemoteAgentInvoke, type RemoteAgentPoller } from '../controller/runClient';
@@ -2049,6 +2049,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     let streamFailed = false;
     try {
       for await (const event of handle.events()) {
+        if (event[INTERRUPTED_BACKGROUND_WORK_IDS]) continue;
         if (run.closing) break;
         if (startsRemoteProductTurn(event)) {
           run.nativeHistoryCheckpoint = undefined;

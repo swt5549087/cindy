@@ -50,6 +50,7 @@ export type AgentEventType =
 export interface AntigravityCommandExit {
   taskId: string;
   toolUseId: string;
+  status?: 'completed' | 'failed' | 'stopped';
 }
 
 export type AntigravityToolActivity =
@@ -59,6 +60,11 @@ export type AntigravityToolActivity =
 
 /** Native identity for host bookkeeping. The tool card keeps its ACP display title. */
 export const ANTIGRAVITY_NATIVE_TOOL_NAME = Symbol('antigravityNativeToolName');
+
+/** Host-only snapshot at the provider's done boundary, even if later events are already queued. */
+export const PENDING_BACKGROUND_WORK = Symbol('pendingBackgroundWork');
+/** IDs retired by an in-place provider process replacement. */
+export const INTERRUPTED_BACKGROUND_WORK_IDS = Symbol('interruptedBackgroundWorkIds');
 
 export interface TurnDiffEventData {
   /** Provider-owned turn identity. Same id updates replace, rather than append to, the prior diff. */
@@ -208,6 +214,8 @@ export interface AgentEvent {
   type: AgentEventType;
   data: unknown;
   [ANTIGRAVITY_NATIVE_TOOL_NAME]?: string;
+  [PENDING_BACKGROUND_WORK]?: { ids: readonly string[]; hasNativeSchedule?: boolean };
+  [INTERRUPTED_BACKGROUND_WORK_IDS]?: readonly string[];
   /** 事件来源标识，便于调试 */
   source?: 'claude-code' | 'codex' | 'pi' | 'antigravity';
   /**

@@ -2780,6 +2780,9 @@ export interface AgentSessionHandle {
    */
   hasLiveBackgroundWork?(): Promise<boolean>;
 
+  /** The provider has process-owned work that it cannot enumerate or rule out. */
+  hasUnverifiableBackgroundWork?(): boolean;
+
   /**
    * Whether closing this runtime keeps the conversation: the next send can reopen
    * the same native session. Idle runtime reclamation releases only runtimes that

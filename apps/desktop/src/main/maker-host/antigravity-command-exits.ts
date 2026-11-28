@@ -35,9 +35,14 @@ export function parseAntigravityCommandExit(
   if (entry.sender !== taskId) return;
   const prefix = `Task id "${taskId}" `;
   if (!entry.content.startsWith(prefix)) return;
-  const header = entry.content.slice(prefix.length).split('\n', 1)[0].trimEnd();
-  if (!/^(?:finished|failed|was canceled)(?: with result:)?$/.test(header)) return;
-  return { taskId, toolUseId: tool.id };
+  const [header, result] = entry.content.slice(prefix.length).split('\n', 2);
+  const outcome = /^(finished|failed|was canceled)(?: with result:)?$/.exec(header.trimEnd())?.[1];
+  if (!outcome) return;
+  // The native command notification can say "finished" even for a nonzero exit.
+  const exitCode = /^Command exited with code (-?\d+)\.?$/.exec(result?.trimEnd() ?? '')?.[1];
+  const status = outcome === 'was canceled' ? 'stopped'
+    : outcome === 'failed' || (exitCode !== undefined && Number(exitCode) !== 0) ? 'failed' : 'completed';
+  return { taskId, toolUseId: tool.id, status };
 }
 
 export function watchAntigravityCommandExits(

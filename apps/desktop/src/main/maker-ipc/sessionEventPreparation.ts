@@ -1,6 +1,6 @@
 import { beginCompanyTurn } from '../usage/companyTokenFacts.js';
 import { NATIVE_HISTORY_CHECKPOINT } from '../remote-agent/nativeHistoryTransfer.js';
-import { NATIVE_SUBSCRIPTION_ACCOUNT } from '@cindy/maker-core';
+import { INTERRUPTED_BACKGROUND_WORK_IDS, NATIVE_SUBSCRIPTION_ACCOUNT, PENDING_BACKGROUND_WORK } from '@cindy/maker-core';
 import { taskResultClientIdForInput } from '../../shared/botCollaboration.js';
 import { readChannelToolScope } from '../im/shared/channelToolScope.js';
 import { isQuietScheduledOutput, revealScheduledOutput } from '../scheduler-host/silent-output.js';
@@ -8,7 +8,7 @@ import { captureTurnUsageContext, type TurnUsageContext } from './turnUsageConte
 import { contextSnapshotForStatus, isContextCompactionSnapshot } from './sessionContextSnapshot.js';
 import type { BotCompactRuntimeRefreshCoordinator } from './botCompactRuntimeRefresh.js';
 import type { AgentEvent, SendOrigin, Session } from '@cindy/maker-core';
-import type { FinishTaskDispatch } from './taskDispatchReceipt.js';
+import { deferTaskDispatchWhileBackgroundRuns, type FinishTaskDispatch } from './taskDispatchReceipt.js';
 
 import { isTurnContinuationBoundaryEvent } from '@cindy/maker-shared/turn-continuation';
 
@@ -135,6 +135,7 @@ export function prepareSessionEvent(
   // Host projections (Session.holdEventStream follow-ups) were already persisted
   // and published to renderers by the host that requested the hold.
   if (event.hostProjection) return;
+  if (event[INTERRUPTED_BACKGROUND_WORK_IDS]) return;
   // Exact patches are main-owned durable data. They have a dedicated summary push and
   // on-demand detail IPC; forwarding the raw diff through maker:event would duplicate a
   // potentially multi-megabyte payload to every renderer and device-link controller.
@@ -184,8 +185,14 @@ export function prepareSessionEvent(
       .filter(id => taskResultClientIdForInput(id) !== null) : [];
   const activeInputId = event.turnScope === 'background' ? null
     : deps.agentInputCoordinatorHolder?.getActiveInputClientId(session.id, event.sessionTurnGeneration);
-  const finishTaskDispatch = activeInputId && (event.type === 'done' || isTerminalTurnErrorEvent(event))
+  const dispatchFinish = activeInputId && (event.type === 'done' || isTerminalTurnErrorEvent(event))
     ? deps.captureTaskDispatchFinish?.(session.id, event.sessionTurnGeneration) : undefined;
+  const isContinuationBoundary = isTurnContinuationBoundaryEvent(event);
+  const pendingWork = event.type === 'done' && !isContinuationBoundary
+    && (event.data as { silentStop?: boolean } | null)?.silentStop !== true
+    ? event[PENDING_BACKGROUND_WORK] : undefined;
+  const finishTaskDispatch = dispatchFinish && pendingWork?.ids.length
+    ? deferTaskDispatchWhileBackgroundRuns(session, pendingWork, dispatchFinish) : dispatchFinish;
   const provenance = deps.agentInputCoordinatorHolder?.getAcceptedInputProvenance(session.id);
   // Capture ownership before onTurnEvent releases the accepted receipt. Automatic
   // retries keep the original group execution; human steering owns its own input.
@@ -251,7 +258,6 @@ export function prepareSessionEvent(
   let shouldMarkTurnStatusIdleAfterBroadcast = false;
   let shouldMarkTurnTerminalIdleAfterBroadcast = false;
   let completedTurnWallClockMs: number | undefined;
-  const isContinuationBoundary = isTurnContinuationBoundaryEvent(event);
   // 探针:continuation 边界命中会跳过 status idle / ended 写 / tracker idle,
   // 若 claim 悬挂会导致 UI 永久「正在生成」。区分「claim 悬挂」与「done 未到达」。
   if (isContinuationBoundary && (event.type === 'done' || event.type === 'status')) {
