@@ -486,6 +486,10 @@ export function listClaudeBackgroundCommandWorkSessions(): string[] {
   return ids;
 }
 
+export function getClaudeSessionBackgroundCommandWork(sessionId: string): boolean {
+  return states.get(sessionId)?.commandWorkActive === true;
+}
+
 /** 会话进程被关闭 / 会话被删除时清账(广播熄灭;插件引擎未完成的工具调用随进程结束)。 */
 export function clearClaudeSessionBackgroundActivity(sessionId: string): void {
   const st = states.get(sessionId);

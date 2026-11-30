@@ -19,6 +19,7 @@ import type { PreparedSessionEvent } from './sessionEventPreparation.js';
 import type { SessionStreamResult } from './sessionEventStream.js';
 import { isSessionErrorSuppressed } from './sessionErrorSuppression.js';
 export interface DeliverSessionEventDeps {
+  readonly onBackgroundTaskChanged?: (sessionId: string) => void;
   readonly sessionListActivityTracker: SessionListActivityTracker;
   readonly attemptBotCompactRuntimeRefresh: (session: Session, reason: string) => void;
   readonly orcaTeamServiceForEvents: Pick<OrcaTeamService, 'captureWorkerTerminalTurn'> | null;
@@ -199,6 +200,7 @@ export function deliverSessionEvent(
     noteBackgroundActivityTurnEnded(session);
   } else if (event.type === 'agent_task_update') {
     syncBackgroundCommandWork(session);
+    deps.onBackgroundTaskChanged?.(session.id);
   }
   if (event.type === 'done' && !isContinuationBoundary) {
     void deps.gitSnapshotCoordinator?.onTurnEnd(session.id);

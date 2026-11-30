@@ -1526,6 +1526,7 @@ import {
 import {
   clearClaudeSessionBackgroundActivity,
   getClaudeSessionBackgroundActivity,
+  getClaudeSessionBackgroundCommandWork,
   listActiveClaudeBackgroundActivitySessions,
   listClaudeBackgroundCommandWorkSessions,
   noteClaudeSessionTurnState,
@@ -1750,20 +1751,27 @@ import {
 } from './productTurnFailureOwner.js';
 import { installSessionTurnObserver } from './sessionTurnObserver.js';
 import { createTaskDispatchReceipts, readTaskDispatchParent, stripTaskDispatchOrigin, taskDispatchClientId, taskDispatchInput } from './taskDispatchReceipt.js';
+import { BACKGROUND_ACTIVITY_WAKE_PREFIX, createBackgroundActivityWake, ownsBackgroundWakeReservation } from './backgroundActivityWake.js';
+import { createTaskDispatchWatchdog, type WatchedDispatch } from './taskDispatchWatchdog.js';
 import { createRemoteSessionHandoff } from '../mcp-integrations/sessionHandoffRemote.js';
 
 let captureTaskDispatchReceiptAccess: Parameters<typeof createTaskDispatchReceipts>[0]['captureAccess'] | undefined;
+let captureBackgroundTurnCompleted: SessionEventDependencies['captureBackgroundTurnCompleted'];
 const taskDispatchReceipts = createTaskDispatchReceipts({
   captureAccess: () => captureTaskDispatchReceiptAccess?.(),
   warn: sessionId => log.warn('Task status receipt could not be delivered', { sessionId }),
 });
+const taskDispatchWatchdog = createTaskDispatchWatchdog(sessionId => log.warn('Task dispatch watchdog delivery failed', { sessionId }));
+const backgroundActivityWake = createBackgroundActivityWake(sessionId => log.warn('Background activity wake failed', { sessionId }));
+const backgroundWakeGenerations = new WeakMap<Session, number>();
 
 export function trackTaskDispatchReply<T extends { ok: boolean }>(
   callerId: string | undefined, targetId: string, send: () => Promise<T>,
 ): Promise<T> {
   if (!callerId) return send();
-  return taskDispatchReceipts.trackSend(callerId,
-    taskDispatchInput(agentInputCoordinatorHolder?.getActiveTaskDispatchInput(callerId)), targetId, send);
+  const input = taskDispatchInput(agentInputCoordinatorHolder?.getActiveTaskDispatchInput(callerId));
+  return taskDispatchWatchdog.trackReply(callerId, targetId,
+    () => backgroundActivityWake.trackReply(callerId, targetId, () => taskDispatchReceipts.trackSend(callerId, input, targetId, send)));
 }
 
 function captureTaskDispatchFinish(sessionId: string, generation?: number) {
@@ -2452,6 +2460,10 @@ const pendingSessionRuntimeFallbackRebuilds = new WeakMap<Session, number>();
  * 但已经排期的 timer / scheduler takeover 仍然存在，不能因此漏清后原地复活。
  */
 function resetAutomaticRecoveryForExplicitStop(sessionId: string): void {
+  const runtime = sessionBindings.getSession(sessionId);
+  if (runtime) backgroundWakeGenerations.set(runtime, runtime.getTurnGeneration());
+  backgroundActivityWake.cancel(sessionId);
+  taskDispatchWatchdog.cancelSession(sessionId);
   mcpSetupBridge.cleanupForSession(sessionId);
   silentStopAutoResumeGuard.noteSessionReset(sessionId);
   interruptedTurnAutoResumeGuard.noteSessionReset(sessionId);
@@ -6357,6 +6369,7 @@ function cleanupClosedSessionRuntime(session: WiredSession): void {
   productTurnUsageTargetTracker.clear(session.id);
   claudeOutputLagTimingGuard.clear(session.id);
   // 后台活动检测:会话进程已关闭(closeSession / 删除),清账并广播横幅熄灭。
+  backgroundActivityWake.cancel(session.id);
   clearClaudeSessionBackgroundActivity(session.id);
   clearSessionPersistState(session.id);
   const subagentRewindStateCleared = clearSubagentObservationRewindState(session.id);
@@ -6391,6 +6404,9 @@ const settlePluginTaskTerminal: NonNullable<SessionEventDependencies['onPluginTa
 
 const sessionEventDependencies: Omit<SessionEventDependencies, 'handleSilentStopTurnEnd'> = {
   captureTaskDispatchFinish,
+  captureBackgroundTurnCompleted: (session, event, inputId) => captureBackgroundTurnCompleted?.(session, event, inputId),
+  onBackgroundTaskChanged: sessionId => backgroundActivityWake.activityChanged(sessionId),
+  onBackgroundTurnReplied: sessionId => backgroundActivityWake.cancel(sessionId),
   onPluginTaskTerminal: settlePluginTaskTerminal,
   onSuccessfulProductTurn: finishProductTurn,
   saveRemoteNativeHistory: (sessionId, data, anchor, persisted) =>
@@ -8298,13 +8314,15 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     return undefined;
   });
   // 会话后台活动翻转 → 广播给所有窗口(renderer 会话内横幅 +「全部停止」入口)。
-  setClaudeBackgroundActivityBroadcaster((payload) =>
-    broadcastToAllWindows(MAKER_PUSH.SESSION_BACKGROUND_ACTIVITY_CHANGED, payload),
-  );
+  setClaudeBackgroundActivityBroadcaster((payload) => {
+    broadcastToAllWindows(MAKER_PUSH.SESSION_BACKGROUND_ACTIVITY_CHANGED, payload);
+    backgroundActivityWake.activityChanged(payload.sessionId);
+  });
   // 回合已结束但后台命令仍在工作 → 广播给所有窗口(任务列表显示运行中)。
-  setClaudeBackgroundCommandWorkBroadcaster((payload) =>
-    broadcastToAllWindows(MAKER_PUSH.SESSION_BACKGROUND_WORK_CHANGED, payload),
-  );
+  setClaudeBackgroundCommandWorkBroadcaster((payload) => {
+    broadcastToAllWindows(MAKER_PUSH.SESSION_BACKGROUND_WORK_CHANGED, payload);
+    backgroundActivityWake.activityChanged(payload.sessionId);
+  });
   // 插件引擎回合外仍在工作 → Agent Island(本机岛面、其他设备与手机的任务列表显示运行中)。
   setPluginEngineBackgroundWorkListener(notifyAgentIslandPluginEngineBackgroundWork);
 
@@ -12673,6 +12691,8 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     forceQueue?: boolean;
     /** Only the session handoff tool can establish a parent on local creation. */
     taskDispatch?: boolean;
+    /** The local handoff already verified the target's dispatcher in its creation input. */
+    watchTaskDispatch?: boolean;
     /** Explicit target delivery preserves the recipient's current plan mode. */
     inheritTargetPlanMode?: boolean;
     /** 插件任务派发的来源(只用于标签与 `[消息来源]`,不是权限判据,也不是 origin)。 */
@@ -13242,6 +13262,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           botTaskCoordination: params.botTaskCoordination,
           authorizationGuard: params.authorizationGuard,
           assertDispatchCurrent: params.assertDispatchCurrent,
+          watchTaskDispatch: params.watchTaskDispatch,
           files: params.files,
           contextFiles: params.contextFiles,
           pastedTextRanges: params.pastedTextRanges,
@@ -13852,18 +13873,23 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         };
       },
       deliver: receipt => runOutsideDeviceLinkInvokeContext(() => runTaskActionRequest(async () => {
-        const { childSessionId, parentSessionId, clientId, title, message } = receipt;
+        const { childSessionId, parentSessionId, clientId, title, message, dispatchClientId, isTerminal, admit } = receipt;
         const assertDeliveryCurrent = () => {
           assertCurrent();
           if (isSessionSharedTaskActive(childSessionId) || isSessionSharedTaskActive(parentSessionId)) {
             throw new Error('Task status receipts are unavailable in shared tasks');
           }
         };
-        assertDeliveryCurrent();
+        let accepted = false;
+        const assertAdmission = () => {
+          assertDeliveryCurrent();
+          if (!accepted && admit && !admit()) throw new Error('Task status delivery is no longer current');
+        };
+        assertAdmission();
         const separator = parentSessionId.indexOf('::');
         const result = separator > 0
           ? await createRemoteSessionHandoff({
-              captureAccess: () => assertDeliveryCurrent,
+              captureAccess: () => assertAdmission,
               invoke: invokeBotPeer,
             })({ deviceId: parentSessionId.slice(0, separator), sessionId: parentSessionId.slice(separator + 2) }, {
               message, taskStatusReceipt: true, sender: async () => ({ sessionId: childSessionId, title: title ?? undefined }),
@@ -13874,13 +13900,140 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
                 senderSessionTitle: title ?? undefined, automaticTaskReceipt: true },
               autoReviewUserText: { kind: 'agent-request' },
               resumeWithStoredPermissionMode: true, inheritTargetPlanMode: true,
-              assertDispatchCurrent: assertDeliveryCurrent,
-              taskActionDeliveryGuard: async () => assertDeliveryCurrent(),
+              assertDispatchCurrent: assertAdmission,
+              taskActionDeliveryGuard: async () => {
+                assertDeliveryCurrent();
+                if (admit) {
+                  const [child, parent] = await Promise.all([
+                    getSessionRowSnapshotStrict(childSessionId), getSessionRowSnapshotStrict(parentSessionId),
+                  ]);
+                  assertDeliveryCurrent();
+                  if (!child || !parent || [child.status, parent.status].some(status => status === 'archived' || status === 'deleted'))
+                    throw new Error('TASK_ACTION_AUTHORIZATION_EXPIRED');
+                }
+              },
             });
+        // Remote queue validation can repeat after the transport has accepted the input
+        // and the watchdog has retired. The owner/shared-task fence still applies.
+        accepted = result.ok || (result.errorCode === 'DELIVERY_UNKNOWN' && admit?.() === true);
+        if (result.ok && isTerminal && dispatchClientId) {
+          taskDispatchWatchdog.settle({ childId: childSessionId, parentId: parentSessionId, clientId: dispatchClientId });
+        }
         if (!result.ok && !['NOT_FOUND', 'ARCHIVED', 'DELETED', 'UNSUPPORTED_CAPABILITY', 'REMOTE_UNSUPPORTED'].includes(result.errorCode)) {
           throw new Error('Task status receipt was not accepted');
         }
       })),
+    };
+  };
+
+  function startDispatchWatchdog(dispatch: WatchedDispatch) {
+    const snapshot = getCurrentDbClientSnapshot();
+    const access = captureTaskDispatchReceiptAccess?.();
+    if (!snapshot || !access) return;
+    const owner = captureDataOwnerBroadcastScope();
+    const { childId, parentId, clientId } = dispatch;
+    const ownerCurrent = () => getCurrentDbClientSnapshot() === snapshot && isDataOwnerBroadcastScopeCurrent(owner)
+      && !isAppSessionBoundaryPending() && !isSessionSharedTaskActive(childId) && !isSessionSharedTaskActive(parentId);
+    const childRunning = () => maker.getSession(childId)?.isTurnRunning() === true;
+    let title: string | null = null;
+    taskDispatchWatchdog.start(dispatch, {
+      read: async () => {
+        if (!ownerCurrent()) return;
+        const db = snapshot.client.drizzle;
+        const localIds = parentId.includes('::') ? [childId] : [parentId, childId];
+        const rows = await db.select({ id: sessions.id, status: sessions.status, title: sessions.title,
+          lastActivityAt: sessions.lastActivityAt, userSendAt: sessions.userSendAt,
+        }).from(sessions).where(inArray(sessions.id, localIds));
+        if (!ownerCurrent() || rows.length !== localIds.length || rows.some(row => row.status === 'archived' || row.status === 'deleted')) return;
+        if (childRunning()) return { phase: 'running' };
+        const child = rows.find(row => row.id === childId)!;
+        title = child.title;
+        const [assistant] = await db.select({ content: messages.content, at: messages.createdAt })
+          .from(messages).where(and(eq(messages.sessionId, childId), eq(messages.role, 'assistant'), isNull(messages.rewindAt)))
+          .orderBy(desc(messages.createdAt), desc(messages.id)).limit(1);
+        const activity = getAgentIslandService()?.getSessionActivitySnapshot(childId);
+        const live = maker.getSession(childId);
+        const waiting = hasPendingAgentInteractionForSession(childId) || getClaudeSessionBackgroundActivity(childId)
+          || getClaudeSessionBackgroundCommandWork(childId) || (live?.listBackgroundTasks().length ?? 0) > 0
+          || (live?.agentKind === 'codex' && await live.hasLiveBackgroundWork());
+        if (!ownerCurrent()) return;
+        if (childRunning()) return { phase: 'running' };
+        return {
+          childAddress: parentId.includes('::') && getSelfDeviceId() ? `${getSelfDeviceId()}::${childId}` : childId,
+          phase: waiting ? 'waiting' : activity?.phase === 'error' ? 'failed'
+            : activity?.phase === 'completed' || assistant ? 'finished' : 'idle',
+          lastActivityAt: Math.max(activity?.lastActivityAtMs ?? 0, child.lastActivityAt ?? child.userSendAt ?? 0, assistant?.at ?? 0),
+          lastReply: visibleMessageTextForConversationSearch('assistant', assistant?.content ?? '').trim().split(/(?<=[.!?。！？])\s+|\r?\n/u).at(-1),
+        };
+      },
+      remind: (message, current) => access.deliver({
+        childSessionId: childId, parentSessionId: parentId, title,
+        clientId: `task-watchdog:${clientId}`, message,
+        admit: () => current() && ownerCurrent() && !childRunning(),
+      }),
+    });
+  }
+
+  captureBackgroundTurnCompleted = (session, event, inputId) => {
+    const { id, agentKind } = session;
+    const generation = event.sessionTurnGeneration;
+    const coordinator = agentInputCoordinatorHolder;
+    if (!coordinator || generation === undefined || session.remoteHostId || inputId.startsWith(BACKGROUND_ACTIVITY_WAKE_PREFIX)
+      || (agentKind !== 'antigravity' && agentKind !== 'claude-code' && agentKind !== 'codex')) return;
+    const provenance = coordinator.getAcceptedInputProvenance(id);
+    if (provenance?.clientId === inputId && provenance.retrySourceClientId?.startsWith(BACKGROUND_ACTIVITY_WAKE_PREFIX)) return;
+    const dispatch = taskDispatchInput(coordinator.getActiveTaskDispatchInput(id, generation));
+    const hasReplied = dispatch && taskDispatchReceipts.replyCheck(id, dispatch);
+    const owner = captureDataOwnerBroadcastScope();
+    let wakeClientId: string | undefined;
+    const ownsReservation = () => ownsBackgroundWakeReservation(generation, session.getTurnGeneration(),
+      wakeClientId, wakeClientId ? coordinator.getActiveInputClientId(id, session.getTurnGeneration()) : null);
+    const isCurrent = () => agentInputCoordinatorHolder === coordinator
+      && isDataOwnerBroadcastScopeCurrent(owner) && !isAppSessionBoundaryPending()
+      && maker.getSession(id) === session && (session.getTurnGeneration() === generation || ownsReservation())
+      && session.getStatus() === 'active' && !session.hasStartedClosing() && !isSessionSharedTaskActive(id);
+    const hasActivity = () => getClaudeSessionBackgroundActivity(id) || getClaudeSessionBackgroundCommandWork(id)
+      || session.listBackgroundTasks().some(task => task.backgroundCommandKind !== 'service');
+    return () => {
+      if (backgroundWakeGenerations.get(session) === generation || !isCurrent()) return;
+      backgroundWakeGenerations.set(session, generation);
+      backgroundActivityWake.completed(id, {
+        parentId: dispatch?.origin.senderSessionId,
+        isCurrent,
+        hasActivity,
+        ...(agentKind === 'codex' ? { probeActivity: () => session.hasLiveBackgroundWork(), mayStartLate: !!dispatch } : {}),
+        hasReplied,
+        wake: async current => {
+          if (!current() || session.isTurnRunning() || session.hasPendingHostOperation()
+            || isSessionTurnPendingCompletion(id) || isGoalInputBlocked(id)) return;
+          const row = await getSessionRowSnapshotStrict(id);
+          if (!current() || !row || row.status === 'archived' || row.status === 'deleted') return;
+          const parentId = dispatch?.origin.senderSessionId
+            ?? readTaskDispatchParent((await readFirstTaskDispatchInput(getDbClient().drizzle, id))?.agentMeta ?? null, id);
+          const message = 'Cindy observed that the background activity from your previous turn has cleared. '
+            + 'Check the results or logs now, and summarize the outcome. '
+            + (parentId ? `Use send_to_session to explicitly report the result to the parent task ${JSON.stringify(parentId)}.` : '');
+          wakeClientId = `${BACKGROUND_ACTIVITY_WAKE_PREFIX}${createId()}`;
+          const assertWakeCurrent = () => {
+            if (!current() || (session.isTurnRunning() && !ownsReservation()) || hasPendingAgentInteractionForSession(id))
+              throw new Error('TASK_ACTION_AUTHORIZATION_EXPIRED');
+          };
+          await runOutsideDeviceLinkInvokeContext(() => runTaskActionRequest(() => sendToSessionInternal({
+            targetSessionId: id, clientId: wakeClientId, message, forceQueue: true,
+            persistedContent: `${UI_ACTION_TRIGGER_PREFIX}${message}`,
+            autoReviewUserText: { kind: 'agent-request' },
+            resumeWithStoredPermissionMode: true, inheritTargetPlanMode: true,
+            assertDispatchCurrent: assertWakeCurrent,
+            taskActionDeliveryGuard: async () => {
+              assertWakeCurrent();
+              const currentRow = await getSessionRowSnapshotStrict(id);
+              if (!currentRow || currentRow.status === 'archived' || currentRow.status === 'deleted')
+                throw new Error('TASK_ACTION_AUTHORIZATION_EXPIRED');
+              assertWakeCurrent();
+            },
+          })));
+        },
+      });
     };
   };
 
@@ -16146,12 +16299,25 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
     authorizationGuard?: BotAuthorizationInputGuard;
     /** Host-only fence checked synchronously at the final enqueue boundary. */
     assertDispatchCurrent?: () => void;
+    watchTaskDispatch?: boolean;
   }): Promise<void> {
     const queued = await buildSessionControlInputItem(params);
     // 崩溃恢复排序:确保先读回持久化队列再追加本条(见 ensureQueueRestored)。
     // 失败时 enqueue 照常入队(shouldQueueNewTurn 已守住不会直发)。
     await inputCoordinator.ensureQueueRestored(params.targetSessionId).catch(() => undefined);
     await assertTaskActionCurrent();
+    const input = taskDispatchInput(queued);
+    const childId = params.targetSessionId;
+    const parentId = input?.origin.senderSessionId;
+    let watchdog: WatchedDispatch | undefined;
+    if (input && parentId && parentId !== childId && !isSessionSharedTaskActive(childId) && !isSessionSharedTaskActive(parentId)) {
+      // Only the creation target and its recorded dispatcher form a parent-child pair.
+      // The same tool also sends replies and ordinary messages to other existing tasks.
+      const acceptedParent = input.origin.dispatchedChildSessionId === childId || params.watchTaskDispatch
+        || (parentId.includes('::')
+          && readTaskDispatchParent((await readFirstTaskDispatchInput(getDbClient().drizzle, childId))?.agentMeta ?? null, childId) === parentId);
+      if (acceptedParent) watchdog = { parentId, childId, clientId: input.clientId };
+    }
     const enqueue = () => {
       params.assertDispatchCurrent?.();
       if (params.onAccepted) {
@@ -16165,8 +16331,12 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
           params.onAcceptedCommit,
         );
       }
-      inputCoordinator.enqueue(params.targetSessionId, queued,
-        params.manualUiSend ? { manualUiSend: true } : undefined, params.sharedReconnectTarget);
+      let duplicate = false;
+      inputCoordinator.enqueue(params.targetSessionId, queued, {
+        manualUiSend: params.manualUiSend,
+        onDuplicate: () => { duplicate = true; },
+      }, params.sharedReconnectTarget);
+      if (watchdog && !duplicate) startDispatchWatchdog(watchdog);
     };
     if (params.authorizationGuard) await commitBotAuthorizationInput(params.authorizationGuard, enqueue);
     else enqueue();
@@ -18470,7 +18640,7 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
         sent = await sendToSessionInternal({
           ...params,
           ...(taskDispatch ? { taskDispatch: true } : {}),
-          ...(forceDispatchQueue ? { forceQueue: true } : {}),
+          ...(forceDispatchQueue ? { forceQueue: true, watchTaskDispatch: true } : {}),
           ...(pluginSource ? { sourcePlugin: pluginSource, inheritTargetPlanMode: true, resumeWithStoredPermissionMode: true } : {}),
           ...(params.deliveryClientId ? { clientId: params.deliveryClientId } : {}),
           autoReviewUserText: pluginSource ? params.message : request.autoReviewUserText,
@@ -20970,6 +21140,10 @@ export function registerMakerIpc(maker: Maker, options: RegisterMakerIpcOptions)
       buildOrcaQueueDispatchNote(item, pendingQueue),
     // 队列项未派发即被丢弃(stop/remove/clearSession) → 释放暂存的 accepted 副作用, 防回调表泄漏。
     onDiscardedQueuedMessage: (sessionId, item, opts) => {
+      const dispatch = taskDispatchInput(item);
+      if (dispatch) taskDispatchWatchdog.settle({
+        parentId: dispatch.origin.senderSessionId, childId: sessionId, clientId: dispatch.clientId,
+      });
       void settleTaskActionInput(item).catch(() => undefined);
       notePluginTaskLifecycle(service => service.discard(sessionId, item, 'cancelled'));
       if (item.durableDelivery === true && !opts?.mergedInto && !opts?.admissionFailed) {

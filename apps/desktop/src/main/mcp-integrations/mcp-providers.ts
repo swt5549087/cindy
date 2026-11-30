@@ -1083,8 +1083,10 @@ export function createDesktopMcpProviders(deps: DesktopMcpProvidersDeps): LiziMc
         moveQueuedMessage: wrap((service, params) => service.moveSessionQueuedMessage(params)),
         steerSession: wrap(async (service, params) => {
           if (params.targetSessionId.includes('::')) {
-            return remoteTurnControl?.steer(params.targetSessionId, () => remoteTurnSender(params.callerSessionId), params.message)
-              ?? turnControlUnavailable;
+            const remote = remoteTurnControl;
+            if (!remote) return turnControlUnavailable;
+            return trackTaskDispatchReply(params.callerSessionId, params.targetSessionId,
+              () => remote.steer(params.targetSessionId, () => remoteTurnSender(params.callerSessionId), params.message));
           }
           return trackTaskDispatchReply(params.callerSessionId, params.targetSessionId, () => service.steerSession(params));
         }),

@@ -977,8 +977,9 @@ describe('production Session event pipeline', () => {
     },
   );
 
-  // Unit regression: the product terminal must retain the exact receipt even
-  // after queue advancement. A silent-stop segment is not a product finish.
+  // Unit regression (§3.2): one accepted handoff followed by done owns its
+  // receipt and background wake cycle even as the queue advances. Controller
+  // tests alone can't catch arming from an interrupted or silent-stop segment.
   it.each([
     [{ status: 'completed', result: 'answer' }, 'finished'],
     [{ status: 'interrupted' }, 'interrupted'],
@@ -986,17 +987,20 @@ describe('production Session event pipeline', () => {
   ] as const)('settles the captured dispatch receipt at the product boundary (%j)', async (data, status) => {
     const h = harness();
     const finish = vi.fn(async () => {});
+    const armWake = vi.fn();
     h.deps.agentInputCoordinatorHolder.getActiveInputClientId.mockReturnValue('accepted-handoff');
     const deps = h.dependencies;
     handleSessionEvent({
       ...deps,
       captureTaskDispatchFinish: () => finish,
+      captureBackgroundTurnCompleted: () => armWake,
       onSuccessfulProductTurn: async (_id, owner) => owner?.finishTaskDispatch?.(),
       onUnsuccessfulProductTurn: async (_id, owner) => owner?.finishTaskDispatch?.(),
     }, h.session, event('done', data, { sessionTurnGeneration: 0 }));
     await microtasks();
     if (status) expect(finish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status }));
     else expect(finish).not.toHaveBeenCalled();
+    expect(armWake).toHaveBeenCalledTimes(status === 'finished' ? 1 : 0);
     await h.dispose();
   });
 

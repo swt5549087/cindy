@@ -134,7 +134,8 @@ interface ReceiptAccess {
     title?: string | null;
     assistantText?: string;
   } | undefined>;
-  deliver(receipt: { childSessionId: string; parentSessionId: string; title?: string | null; clientId: string; message: string }): Promise<void>;
+  deliver(receipt: { childSessionId: string; parentSessionId: string; title?: string | null; clientId: string; message: string;
+    dispatchClientId?: string; isTerminal?: boolean; admit?: () => boolean }): Promise<void>;
 }
 
 interface DispatchTurn {
@@ -158,6 +159,13 @@ export function createTaskDispatchReceipts(deps: {
     return turn;
   };
   return {
+    replyCheck(sessionId: string, input: TaskDispatchInput): () => Promise<boolean> {
+      const turn = getTurn(sessionId, input.clientId);
+      return async () => {
+        await Promise.all(turn.outbound);
+        return turn.sent;
+      };
+    },
     trackSend<T extends { ok: boolean }>(
       sessionId: string, input: TaskDispatchInput | undefined, targetSessionId: string, send: () => Promise<T>,
     ): Promise<T> {
@@ -200,7 +208,8 @@ export function createTaskDispatchReceipts(deps: {
             `status: ${outcome.status}`,
             ...(summary ? [`summary: ${JSON.stringify(summary)}`] : []),
           ].join('\n');
-          await access.deliver({ childSessionId: sessionId, parentSessionId, title, clientId, message });
+          await access.deliver({ childSessionId: sessionId, parentSessionId, title, clientId, message,
+            dispatchClientId: input.clientId, isTerminal: outcome.status === 'finished' || outcome.status === 'failed' });
         } catch {
           deps.warn(sessionId);
         }

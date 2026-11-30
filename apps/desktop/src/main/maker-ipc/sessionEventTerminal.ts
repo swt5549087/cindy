@@ -59,6 +59,7 @@ import {
   type ProductTurnFailureOwner,
 } from './productTurnFailureOwner.js';
 export interface FinishSessionTerminalEventDeps {
+  readonly onBackgroundTurnReplied?: (sessionId: string) => void;
   readonly saveRemoteNativeHistory?: (sessionId: string, data: unknown, anchor: string, persisted: Promise<unknown>) => void;
   readonly sessionListActivityTracker: SessionListActivityTracker;
   readonly onPluginTaskTerminal?: (sessionId: string, execution: { instanceId: string; generation: number }, outcome: 'completed' | 'failed' | 'cancelled' | 'interrupted', outputMessageId?: string, inputClientIds?: string[]) => void;
@@ -166,6 +167,12 @@ export function finishSessionTerminalEvent(
     isGatewayProxyTokenRecovery,
     groupLaneInputClientId,
   } = prepared;
+  if (event.turnScope === 'background' && event.type === 'done'
+    && isSuccessfulAssistantReplyDoneData(event.data)
+    && typeof (event.data as { result?: unknown } | null)?.result === 'string'
+    && (event.data as { result: string }).result.trim()) {
+    deps.onBackgroundTurnReplied?.(session.id);
+  }
   const { persistId, workerTerminalCapture, providerGroupHoldId } = delivery;
   const terminalOwner =
     event.type === 'done' || isTerminalTurnErrorEvent(event)
@@ -617,6 +624,7 @@ export function finishSessionTerminalEvent(
       !deps.agentInputCoordinatorHolder?.isAutoResumePending(session.id) &&
       !deps.agentInputCoordinatorHolder?.isAutoResumeDeferred(session.id)
     ) {
+      if ((event.data as { silentStop?: boolean } | null)?.silentStop !== true) prepared.completedBackgroundTurn?.();
       const callback = deps.onSuccessfulProductTurn;
       if (callback && terminalOwner) {
         void callback(session.id, terminalOwner).catch(() =>

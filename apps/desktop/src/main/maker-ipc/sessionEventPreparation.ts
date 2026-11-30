@@ -65,6 +65,7 @@ import {
 
 export interface PrepareSessionEventDeps extends InteractionDismissedDeps {
   readonly captureTaskDispatchFinish?: (sessionId: string, generation?: number) => FinishTaskDispatch | undefined;
+  readonly captureBackgroundTurnCompleted?: (session: Session, event: AgentEvent, inputId: string) => (() => void) | undefined;
   readonly sessionListActivityTracker: SessionListActivityTracker;
   readonly botCompactRuntimeRefreshCoordinator: Pick<BotCompactRuntimeRefreshCoordinator, 'noteBoundary'>;
   readonly isFencedStaleSessionTerminal: (sessionId: string, event: AgentEvent) => boolean;
@@ -187,6 +188,8 @@ export function prepareSessionEvent(
     : deps.agentInputCoordinatorHolder?.getActiveInputClientId(session.id, event.sessionTurnGeneration);
   const dispatchFinish = activeInputId && (event.type === 'done' || isTerminalTurnErrorEvent(event))
     ? deps.captureTaskDispatchFinish?.(session.id, event.sessionTurnGeneration) : undefined;
+  const completedBackgroundTurn = activeInputId && event.type === 'done'
+    ? deps.captureBackgroundTurnCompleted?.(session, event, activeInputId) : undefined;
   const isContinuationBoundary = isTurnContinuationBoundaryEvent(event);
   const pendingWork = event.type === 'done' && !isContinuationBoundary
     && (event.data as { silentStop?: boolean } | null)?.silentStop !== true
@@ -480,6 +483,7 @@ export function prepareSessionEvent(
     botTaskResultInputIds,
     pluginTargetInputIds,
     finishTaskDispatch,
+    completedBackgroundTurn,
     activeInputId,
     groupLaneInputClientId,
     broadcastEvent,

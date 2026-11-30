@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { INTERRUPTED_BACKGROUND_WORK_IDS, type AgentEvent } from '@cindy/maker-core';
 import { createTaskDispatchReceipts, deferTaskDispatchWhileBackgroundRuns, readTaskDispatchParent, stripTaskDispatchOrigin, taskDispatchInput, type TaskDispatchInput } from '../taskDispatchReceipt.js';
 import type { AgentInputQueuedMessage } from '../../../shared/agentInputQueue.js';
+import { createBackgroundActivityWake, ownsBackgroundWakeReservation } from '../backgroundActivityWake.js';
+import { createTaskDispatchWatchdog } from '../taskDispatchWatchdog.js';
 
 // Unit regression: drive the host receipt service with the first input's persisted
 // origin and a terminal callback. Existing handoff tests stop at queue acceptance,
@@ -80,6 +82,7 @@ describe('task dispatch status receipt', () => {
     expect(deliver).toHaveBeenCalledExactlyOnceWith({
       childSessionId: 'child', parentSessionId: parent, title: 'Child task', clientId: expect.stringMatching(/^task-status:/),
       message: expect.stringContaining(`session_id: ${parent.includes('::') ? 'mac-mini::child' : 'child'}\ntitle: "Child task"\nstatus: finished\nsummary: "Finished the work"`),
+      dispatchClientId: 'request', isTerminal: true,
     });
   });
 
@@ -120,5 +123,116 @@ describe('task dispatch status receipt', () => {
     await service.capture('child', taskDispatchInput({ clientId: 'stranger', origin: { ...origin, senderSessionId: 'other' } }))?.({ status: 'finished' });
     expect(deliver).not.toHaveBeenCalled();
     expect(readTaskDispatchParent(JSON.stringify({ origin: reverse }), 'parent')).toBeUndefined();
+  });
+});
+
+// Unit, engineering-conventions §3.2. The receipt tests end at delivery and
+// miss a dispatched task that stays silent, or a child whose work clears
+// after its turn. Drive the host controllers using one pair and fake time.
+describe('task dispatch watchdog', () => {
+  const tenMinutes = 600_000;
+  const dispatch = { parentId: 'parent', childId: 'child', clientId: 'request' };
+  afterEach(() => vi.useRealTimers());
+
+  it('defers while the child is running and sends one structured reminder when it waits', async () => {
+    vi.useFakeTimers();
+    let phase = 'running';
+    const notifyParent = vi.fn();
+    const watchdog = createTaskDispatchWatchdog(vi.fn());
+    watchdog.start(dispatch, {
+      read: async () => ({ phase, lastReply: 'The build log is available.' }),
+      remind: async (message, current) => { if (current()) notifyParent(message); },
+    });
+    await vi.advanceTimersByTimeAsync(tenMinutes);
+    expect(notifyParent).not.toHaveBeenCalled();
+    phase = 'waiting';
+    await vi.advanceTimersByTimeAsync(tenMinutes * 3);
+    expect(notifyParent).toHaveBeenCalledExactlyOnceWith([
+      'Task dispatch watchdog', 'sessionId: "child"', 'phase: "waiting"', 'idle_minutes: 20',
+      'summary: "The build log is available."',
+    ].join('\n'));
+  });
+
+  it.each(['send', 'receipt', 'stopped', 'archived'] as const)('stays quiet after %s', async reason => {
+    vi.useFakeTimers();
+    const remind = vi.fn();
+    const watchdog = createTaskDispatchWatchdog(vi.fn());
+    watchdog.start(dispatch, {
+      read: async () => reason === 'archived' ? undefined : { phase: 'finished' },
+      remind,
+    });
+    if (reason === 'send') await watchdog.trackReply('child', 'parent', async () => ({ ok: true }));
+    if (reason === 'receipt') watchdog.settle(dispatch);
+    if (reason === 'stopped') watchdog.cancelSession('parent');
+    await vi.advanceTimersByTimeAsync(tenMinutes);
+    expect(remind).not.toHaveBeenCalled();
+  });
+
+  it('keeps the newer timer when the previous dispatch reports late', async () => {
+    vi.useFakeTimers();
+    const watchdog = createTaskDispatchWatchdog(vi.fn());
+    const remind = vi.fn();
+    const access = { read: async () => ({ phase: 'idle' }), remind };
+    watchdog.start(dispatch, access);
+    let accept!: (result: { ok: boolean }) => void;
+    const reply = watchdog.trackReply('child', 'parent', () => new Promise<{ ok: boolean }>(resolve => { accept = resolve; }));
+    await Promise.resolve();
+    watchdog.start({ ...dispatch, clientId: 'new-request' }, access);
+    watchdog.settle(dispatch);
+    accept({ ok: true });
+    await reply;
+    await vi.advanceTimersByTimeAsync(tenMinutes);
+    expect(remind).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('background activity wake', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('admits its own next-generation reservation while fencing a competing user turn', () => {
+    expect(ownsBackgroundWakeReservation(3, 4, 'wake', 'wake')).toBe(true);
+    expect(ownsBackgroundWakeReservation(3, 4, 'wake', 'user')).toBe(false);
+    expect(ownsBackgroundWakeReservation(3, 5, 'wake', 'wake')).toBe(false);
+  });
+
+  it.each(['event', 'probe'] as const)('wakes once after detected activity clears via %s', async source => {
+    vi.useFakeTimers();
+    let active = true;
+    const wake = vi.fn();
+    const controller = createBackgroundActivityWake(vi.fn());
+    controller.completed('child', { isCurrent: () => true, hasActivity: () => source === 'event' && active,
+      ...(source === 'probe' ? { probeActivity: async () => active } : {}),
+      wake: async current => { if (current()) wake(); },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(wake).not.toHaveBeenCalled();
+    active = false;
+    if (source === 'event') controller.activityChanged('child');
+    await vi.advanceTimersByTimeAsync(5_000);
+    active = true;
+    controller.activityChanged('child');
+    active = false;
+    controller.activityChanged('child');
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['new turn', 'stopped', 'explicit reply', 'terminal reply', 'no activity'] as const)('does not wake after %s', async reason => {
+    vi.useFakeTimers();
+    const wake = vi.fn();
+    let active = reason !== 'no activity';
+    let current = true;
+    const controller = createBackgroundActivityWake(vi.fn());
+    controller.completed('child', {
+      parentId: 'parent', isCurrent: () => current, hasActivity: () => active, wake,
+      hasReplied: async () => reason === 'terminal reply',
+    });
+    active = false;
+    controller.activityChanged('child');
+    if (reason === 'new turn') current = false;
+    if (reason === 'stopped') controller.cancel('child');
+    if (reason === 'explicit reply') await controller.trackReply('child', 'parent', async () => ({ ok: true }));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(wake).not.toHaveBeenCalled();
   });
 });
