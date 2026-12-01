@@ -13,8 +13,11 @@ import * as proxyBridge from '../cli-proxy-bridge';
 import { createMakerLogger } from '../logger-adapter';
 import { resolveDesktopOutboundProxy } from '../outbound-proxy-resolver';
 
+// Unit: the account host used to retire the running CLI on installation.
+// A newer manifest with a failed probe must preserve connection.json, and a
+// compatible preview must only affect new sessions after explicit activation.
 it.runIf(runtime.supportsAntigravityRuntime())(
-  'keeps the working account and CLI until an upgrade passes both verification steps',
+  'prepares a verified upgrade without interrupting the working CLI',
   async () => {
     const directory = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'agy-install-test-'));
     const ownerId = 'managed-install-test-owner';
@@ -23,13 +26,14 @@ it.runIf(runtime.supportsAntigravityRuntime())(
     const managed = path.join(storage, 'managed-runtimes', 'antigravity');
     const readConfig = async () => JSON.parse(await fs.readFile(configPath, 'utf8'));
     vi.spyOn(session, 'getActiveAppSession').mockReturnValue({ mode: 'local', dataOwnerId: ownerId, generation: 1 });
-    const release = vi.spyOn(download, 'fetchAntigravityRelease').mockResolvedValue({ version: '1.5.13', url: 'test', sha512: 'a'.repeat(128) });
+    const release = vi.spyOn(download, 'fetchAntigravityRelease').mockResolvedValue({ version: '1.5.9', url: 'test', sha512: 'a'.repeat(128) });
     const fetchBinary = vi.spyOn(download, 'downloadAntigravityRelease').mockImplementation(async (_fetcher, _release, _platform, stage) => {
       const file = path.join(stage, 'agy.exe');
       await fs.writeFile(file, 'mock runtime');
       return file;
     });
-    const signature = vi.spyOn(runtime, 'assertVerifiedAntigravityBinary').mockImplementation(file => file);
+    vi.spyOn(runtime, 'assertVerifiedAntigravityBinary').mockImplementation(file => file);
+    const signature = vi.spyOn(runtime, 'verifyAntigravityBinary').mockImplementation(async file => file);
     const spawn = vi.spyOn(transport, 'spawnAcp').mockImplementation(() => ({} as ReturnType<typeof transport.spawnAcp>));
     const probe = vi.spyOn(agent, 'probeAntigravityRuntime').mockResolvedValue(undefined);
     const bridgeUrl = 'http://127.0.0.1:17893';
@@ -40,12 +44,13 @@ it.runIf(runtime.supportsAntigravityRuntime())(
       vi.stubEnv(key, undefined);
     }
     const retire = vi.fn(async () => {});
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const agy = buildAntigravityAgent(directory, createMakerLogger('agy-install-test'), undefined, retire)!;
       const accounts = getAntigravityAccounts()!;
       const initial = await accounts.install();
       const first = await readConfig();
-      expect(initial).toMatchObject({ configured: true, connected: false });
+      expect(initial).toMatchObject({ configured: true, connected: false, runtime: { version: '1.5.9' } });
       expect(signature.mock.invocationCallOrder[0]).toBeLessThan(probe.mock.invocationCallOrder[0]);
 
       // Unit: desktop launch with no shell proxy must supply the system proxy
@@ -70,19 +75,70 @@ it.runIf(runtime.supportsAntigravityRuntime())(
       expect(fetchBinary).toHaveBeenCalledTimes(1);
       expect(retire).not.toHaveBeenCalled();
 
-      release.mockResolvedValue({ version: '1.5.14', url: 'test', sha512: 'b'.repeat(128) });
+      await fs.writeFile(configPath, JSON.stringify({ ...first, disconnectedProfiles: [] }));
+      const original = await readConfig();
+      const tasks: Array<{ methods: string[]; close: ReturnType<typeof vi.fn> }> = [];
+      spawn.mockImplementation((_binary, _args, _cwd, options) => {
+        if (options?.isolatedHome) return {} as ReturnType<typeof transport.spawnAcp>;
+        const task = { methods: [] as string[], close: vi.fn(async () => {}) };
+        tasks.push(task);
+        let listener: ((line: string) => void) | undefined;
+        return {
+          close: task.close,
+          onLine: onLine => { listener = onLine; return () => { listener = undefined; }; },
+          onClose: () => () => {},
+          write(line) {
+            const { id, method } = JSON.parse(line);
+            task.methods.push(method);
+            if (id === undefined) return;
+            let result: object = {};
+            if (method === 'initialize') result = { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server' }, authMethods: [{ id: 'oauth-personal' }] };
+            if (method === 'session/new') result = {
+              sessionId: 'test-session',
+              models: { currentModelId: 'gemini-test', availableModels: [{ modelId: 'gemini-test', name: 'Gemini' }] },
+              _meta: { antigravity: { tier: { id: 'pro', name: 'Google AI Pro' } } },
+            };
+            queueMicrotask(() => listener?.(JSON.stringify({ jsonrpc: '2.0', id, result })));
+          },
+        };
+      });
+      const options = { workingDir: directory, providerId: 'google-antigravity-subscription', model: 'gemini-test' };
+      const oldSession = await agy.startSession(options);
+
+      release.mockResolvedValue({ version: '1.5.10', url: 'test', sha512: 'b'.repeat(128) });
+      expect(await accounts.checkUpdate()).toMatchObject({ runtime: { version: '1.5.9', latestVersion: '1.5.10', updateAvailable: true } });
+      expect(fetchBinary).toHaveBeenCalledTimes(1);
+      const priorProbes = probe.mock.calls.length;
+      signature.mockRejectedValueOnce(new Error('invalid Google signature'));
+      await expect(accounts.update('1.5.10')).rejects.toThrow('invalid Google signature');
+      expect(probe).toHaveBeenCalledTimes(priorProbes);
+      expect(await readConfig()).toEqual(original);
       probe.mockRejectedValueOnce(new Error('incompatible ACP'));
-      await expect(accounts.install()).rejects.toThrow('incompatible ACP');
-      expect(await readConfig()).toEqual(first);
+      await expect(accounts.update('1.5.10')).rejects.toThrow('incompatible ACP');
+      expect(await readConfig()).toEqual(original);
       expect(await fs.readdir(managed)).toEqual([path.basename(path.dirname(first.binaryPath))]);
       expect(retire).not.toHaveBeenCalled();
 
-      expect(await accounts.install()).toMatchObject({ configured: true, activeId: initial.activeId });
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(() => expect(fetchBinary).toHaveBeenCalledTimes(4), { interval: 5 });
+      expect(await readConfig()).toEqual(original);
+      expect(await accounts.update('1.5.10')).toMatchObject({
+        configured: true, activeId: initial.activeId, runtime: { version: '1.5.10', updateAvailable: false },
+      });
+      expect(fetchBinary).toHaveBeenCalledTimes(4);
+      expect(release).toHaveBeenCalledTimes(2);
       const last = await readConfig();
       expect(last.binaryPath).not.toBe(first.binaryPath);
       expect(last.managedRelease).toBe('b'.repeat(128));
       expect(last.profiles).toEqual(first.profiles);
-      expect(retire).toHaveBeenCalledOnce();
+      expect(retire).not.toHaveBeenCalled();
+      expect(tasks[0].close).not.toHaveBeenCalled();
+      await oldSession.send({ type: 'user', content: 'Continue on the running CLI' });
+      expect(tasks[0].methods).toContain('session/prompt');
+      const newSession = await agy.startSession(options);
+      expect(spawn.mock.lastCall?.[0]).toBe(last.binaryPath);
+      await newSession.close();
+      await oldSession.close();
 
       await accounts.remove(initial.activeId!);
       const callsBeforeReconnect = fetchBinary.mock.calls.length;
@@ -92,6 +148,7 @@ it.runIf(runtime.supportsAntigravityRuntime())(
       expect(reconnected.activeId).not.toBeNull();
       expect(fetchBinary).toHaveBeenCalledTimes(callsBeforeReconnect);
     } finally {
+      vi.useRealTimers();
       vi.unstubAllEnvs();
       vi.restoreAllMocks();
       await fs.rm(directory, { recursive: true, force: true });

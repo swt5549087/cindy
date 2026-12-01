@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -23,26 +23,29 @@ function fingerprint(file: string): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode].join(':');
 }
 
-/** Check the OS signature before the CLI receives any account, workspace, or ACP arguments. */
-export function assertVerifiedAntigravityBinary(binary: string): string {
+function candidateFingerprint(binary: string): string {
   if (!supportsAntigravityRuntime() || !path.isAbsolute(binary)
     || fs.realpathSync(binary) !== binary
-    || !/^(?:agy|antigravity)(?:\.exe)?$/i.test(path.basename(binary))) {
+    || !/^(?:agy|antigravity)(?:\.exe)?$/i.test(path.basename(binary))
+    || (process.platform === 'win32' && !/\.exe$/i.test(binary))) {
     throw new Error('ANTIGRAVITY_UNVERIFIED_RUNTIME');
   }
   fs.accessSync(binary, fs.constants.X_OK);
-  const before = fingerprint(binary);
-  if (verificationCache.get(binary) === before) return before;
-  verificationCache.delete(binary);
+  return fingerprint(binary);
+}
+
+function signatureCommand(binary: string) {
   const options = { timeout: 15_000, windowsHide: true, stdio: 'ignore' as const };
-  const windows = process.platform === 'win32';
-  if (windows && !/\.exe$/i.test(binary)) throw new Error('ANTIGRAVITY_UNVERIFIED_RUNTIME');
-  const result = windows
-    ? spawnSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
-        '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_SIGNATURE_CHECK, 'utf16le').toString('base64'),
-      ], { ...options, env: { ...process.env, CINDY_AGY_VERIFY_PATH: Buffer.from(binary).toString('base64') } })
-    : spawnSync('/usr/bin/codesign', ['--verify', '--strict', '-R', `=${GOOGLE_MAC_REQUIREMENT}`, binary], options);
-  if (result.status !== 0 || result.error || fingerprint(binary) !== before || fs.realpathSync(binary) !== binary) {
+  if (process.platform === 'win32') return {
+    file: path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(WINDOWS_SIGNATURE_CHECK, 'utf16le').toString('base64')],
+    options: { ...options, env: { ...process.env, CINDY_AGY_VERIFY_PATH: Buffer.from(binary).toString('base64') } },
+  };
+  return { file: '/usr/bin/codesign', args: ['--verify', '--strict', '-R', `=${GOOGLE_MAC_REQUIREMENT}`, binary], options };
+}
+
+function cacheVerifiedBinary(binary: string, before: string, verified: boolean): string {
+  if (!verified || fingerprint(binary) !== before || fs.realpathSync(binary) !== binary) {
     throw new Error('ANTIGRAVITY_UNVERIFIED_RUNTIME');
   }
   if (verificationCache.size >= 16) {
@@ -51,4 +54,31 @@ export function assertVerifiedAntigravityBinary(binary: string): string {
   }
   verificationCache.set(binary, before);
   return before;
+}
+
+/** Check the OS signature before the CLI receives any account, workspace, or ACP arguments. */
+export function assertVerifiedAntigravityBinary(binary: string): string {
+  const before = candidateFingerprint(binary);
+  if (verificationCache.get(binary) === before) return before;
+  verificationCache.delete(binary);
+  const { file, args, options } = signatureCommand(binary);
+  const result = spawnSync(file, args, options);
+  return cacheVerifiedBinary(binary, before, result.status === 0 && !result.error);
+}
+
+/** Installation and background staging verify cold binaries off the main thread. */
+export async function verifyAntigravityBinary(binary: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
+  const before = candidateFingerprint(binary);
+  if (verificationCache.get(binary) === before) return before;
+  verificationCache.delete(binary);
+  const { file, args, options } = signatureCommand(binary);
+  const verified = await new Promise<boolean>(resolve => {
+    const child = spawn(file, args, { ...options, signal });
+    let failed = false;
+    child.once('error', () => { failed = true; });
+    child.once('close', code => resolve(code === 0 && !failed));
+  });
+  signal?.throwIfAborted();
+  return cacheVerifiedBinary(binary, before, verified);
 }

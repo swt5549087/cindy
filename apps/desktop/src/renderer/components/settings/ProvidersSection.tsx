@@ -1605,6 +1605,8 @@ function AntigravitySubscriptionHeader({ provider, onChanged, children }: { prov
   });
   const connected = accounts?.connected ?? provider.connected;
   const active = accounts?.accounts.find(account => account.id === accounts.activeId);
+  const cliVersion = accounts?.runtime?.version;
+  const updateVersion = accounts?.runtime?.updateAvailable ? accounts.runtime.latestVersion : undefined;
   const text = (key: string) => t(`settings.providers.antigravity.${key}`);
   const accountName = (account: AntigravityAccountsView['accounts'][number], index: number) =>
     account.identity || (account.id === 'default' ? text('existing') : t('settings.providers.antigravity.account', { number: index + 1 }));
@@ -1624,6 +1626,25 @@ function AntigravitySubscriptionHeader({ provider, onChanged, children }: { prov
     });
     return () => { cancelled = true; unsubscribe?.(); };
   }, [api, onStateChanged, read]);
+
+  useEffect(() => {
+    if (!api || !cliVersion) return;
+    let cancelled = false;
+    const check = () => {
+      const owner = getDataOwnerGeneration();
+      if (owner.dataOwnerId !== dataOwnerId || pendingRef.current) return;
+      const sequence = readSequence.current;
+      void api({ action: 'checkUpdate' }, { dataOwnerId, ownerGeneration: owner.generation }).then(value => {
+        if (!cancelled && sequence === readSequence.current && isDataOwnerGenerationCurrent(owner)) updateView(owner, value);
+      }).catch(() => {});
+    };
+    check();
+    window.addEventListener('focus', check);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', check);
+    };
+  }, [api, cliVersion, dataOwnerId, updateView]);
 
   useEffect(() => {
     mounted.current = true;
@@ -1722,6 +1743,15 @@ function AntigravitySubscriptionHeader({ provider, onChanged, children }: { prov
       {accounts && !accounts.configured && <div className="flex flex-wrap items-center gap-2">
         <Button variant="secondary" size="sm" disabled={pending !== null}
           onClick={() => void run({ action: 'configure' })}>{text('configure')}</Button>
+      </div>}
+      {accounts?.configured && cliVersion && <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-13 text-[var(--text-secondary)]">
+          {t('settings.providers.antigravity.cliVersion', { version: cliVersion })}
+        </p>
+        {updateVersion && <Button variant="secondary" size="sm" disabled={pending !== null}
+          onClick={() => void run({ action: 'update', version: updateVersion })}>
+          {t('settings.providers.antigravity.update', { version: updateVersion })}
+        </Button>}
       </div>}
       {accounts && active ? <>
         <div className="flex flex-wrap items-end gap-2">

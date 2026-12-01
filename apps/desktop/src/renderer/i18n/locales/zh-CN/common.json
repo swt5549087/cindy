@@ -4439,6 +4439,8 @@
         "hiddenBanner": "已从这台电脑的模型选择器中隐藏。收藏和正在使用它的任务不受影响。"
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "升级到 {{version}}",
         "configure": "手动接入",
         "install": "一键安装并接入",
         "update": "更新 Antigravity CLI",

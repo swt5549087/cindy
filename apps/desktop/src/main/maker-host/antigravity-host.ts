@@ -16,7 +16,7 @@ import { resolveDesktopOutboundProxy } from './outbound-proxy-resolver.js';
 import { ensureCliProxyBridge } from './cli-proxy-bridge.js';
 import { antigravityConnected, setAntigravityState } from './antigravity-state.js';
 
-import { assertVerifiedAntigravityBinary, supportsAntigravityRuntime } from './antigravity-runtime.js';
+import { assertVerifiedAntigravityBinary, supportsAntigravityRuntime, verifyAntigravityBinary } from './antigravity-runtime.js';
 import { watchAntigravityCommandExits } from './antigravity-command-exits.js';
 import { clearAntigravityProcessActivity } from './claude-session-background-activity.js';
 
@@ -25,7 +25,16 @@ import { downloadAntigravityRelease, fetchAntigravityRelease, managedAntigravity
 const LEGACY_PROFILE = 'default';
 const PROFILE_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const MAX_PROFILES = 32;
+const UPDATE_CHECK_MS = 24 * 60 * 60_000;
+const UPDATE_RETRY_MS = 15 * 60_000;
 type Connection = Record<string, unknown>;
+type Release = Awaited<ReturnType<typeof fetchAntigravityRelease>>;
+
+function isNewerRelease(latest: string, installed: string): boolean {
+  const previous = installed.split('.').map(Number);
+  const difference = latest.split('.').map((part, index) => Number(part) - previous[index]).find(value => value !== 0);
+  return (difference ?? 0) > 0;
+}
 
 async function resolveAntigravityHttpsProxy(): Promise<string | undefined> {
   if (hasProxyEnvConfig()) return undefined;
@@ -40,12 +49,15 @@ interface AntigravityAccounts {
   read(): AntigravityAccountsView;
   configure(binaryPath: string): Promise<AntigravityAccountsView>;
   install(): Promise<AntigravityAccountsView>;
+  checkUpdate(): Promise<AntigravityAccountsView>;
+  update(expectedVersion: string): Promise<AntigravityAccountsView>;
   add(): Promise<AntigravityAccountsView>;
   select(id: string): Promise<AntigravityAccountsView>;
   remove(id: string): Promise<AntigravityAccountsView>;
   usage(): Promise<AntigravityAccountsView>;
 }
 let currentAccounts: AntigravityAccounts | null = null;
+let stopRuntimeUpdates: (() => void) | undefined;
 const quotaChangeListeners = new Set<() => void>();
 export function onAntigravityQuotaChanged(listener: () => void): () => void {
   quotaChangeListeners.add(listener);
@@ -75,6 +87,8 @@ function createAntigravityAgent(
   closeTaskSessions?: () => Promise<void>,
   canWakeTaskSession?: (sessionId: string, instanceId: string) => boolean,
 ): AntigravityAgent | null {
+  stopRuntimeUpdates?.();
+  stopRuntimeUpdates = undefined;
   currentAccounts = null;
   setAntigravityState(null);
   if (!supportsAntigravityRuntime()) return null;
@@ -86,6 +100,8 @@ function createAntigravityAgent(
   const ownerKey = createHash('sha256').update(owner ?? 'local').digest('hex').slice(0, 24);
   const root = path.join(userData, 'google-subscription', ownerKey);
   const configPath = path.join(root, 'connection.json');
+  const managedRoot = path.join(root, 'managed-runtimes', 'antigravity');
+  const platform = managedAntigravityPlatform();
   const ownerDirectory = (directory: string, create = false): void => {
     let current = fs.realpathSync(userData);
     for (const component of path.relative(userData, directory).split(path.sep)) {
@@ -194,18 +210,18 @@ function createAntigravityAgent(
     }
     return { binary: config.binaryPath, id, version, config };
   };
-  const isCurrentBinding = (binding: Binding): boolean => {
+  const isCurrentBinding = (binding: Binding, allowRuntimeUpgrade = false): boolean => {
     if (!isOwner() || binding.version !== version) return false;
     try {
       const current = getBinding();
-      return current.binary === binding.binary && current.id === binding.id;
+      return current.id === binding.id && (allowRuntimeUpgrade || current.binary === binding.binary);
     } catch { return false; }
   };
-  const assertCurrentBinding = (binding: Binding): void => {
-    if (!isCurrentBinding(binding)) throw new Error('ANTIGRAVITY_CONNECTION_CHANGED');
+  const assertCurrentBinding = (binding: Binding, allowRuntimeUpgrade = false): void => {
+    if (!isCurrentBinding(binding, allowRuntimeUpgrade)) throw new Error('ANTIGRAVITY_CONNECTION_CHANGED');
   };
-  const checkPolicy = (binding: Binding, initializeSettings = true): void => {
-    assertCurrentBinding(binding);
+  const checkPolicy = (binding: Binding, initializeSettings = true, allowRuntimeUpgrade = false): void => {
+    assertCurrentBinding(binding, allowRuntimeUpgrade);
     const geminiDir = geminiHome(binding.id);
     const settingsPath = path.join(geminiDir, 'antigravity-cli', 'settings.json');
     ownerDirectory(path.dirname(settingsPath), initializeSettings);
@@ -236,7 +252,7 @@ function createAntigravityAgent(
     async connect(cwd, opts, assertQuotaBinding) {
       assertAccountIdle();
       assertQuotaBinding?.();
-      const binding = getBinding();
+      let binding = getBinding();
       const stableSession = opts !== undefined;
       const sessionScope = binding.id === LEGACY_PROFILE ? '' : `antigravity-profile:${binding.id}:`;
       assertVerifiedAntigravityBinary(binding.binary);
@@ -248,6 +264,8 @@ function createAntigravityAgent(
         // MCP and proxy preparation yield. Recheck the owner and profile before spawning.
         assertAccountIdle();
         assertQuotaBinding?.();
+        assertCurrentBinding(binding, true);
+        binding = getBinding();
         checkPolicy(binding, !assertQuotaBinding);
         if (stableSession) assertProfileIdentity(readConnection(), binding.id);
         assertVerifiedAntigravityBinary(binding.binary);
@@ -272,7 +290,7 @@ function createAntigravityAgent(
         void transport.whenExited?.then(() => transports.delete(tracked));
         const { sessionId, sessionInstanceId } = opts ?? {};
         return {
-          sessionScope, isCurrent: () => isCurrentBinding(binding),
+          sessionScope, isCurrent: () => isCurrentBinding(binding, true),
           useCachedAuthentication: stableSession && !antigravityNativeResumeId(opts.resumeSessionId, sessionScope) && binding.id !== LEGACY_PROFILE,
           mcpServers: tools?.mcpServers, dispose: tools?.dispose,
           transport: tracked,
@@ -280,9 +298,9 @@ function createAntigravityAgent(
           canWakeAfterCommandExit: sessionId && sessionInstanceId && canWakeTaskSession
             ? () => canWakeTaskSession(sessionId, sessionInstanceId)
             : undefined,
-          assertSubscriptionOnly: async () => checkPolicy(binding, !assertQuotaBinding),
+          assertSubscriptionOnly: async () => checkPolicy(binding, !assertQuotaBinding, true),
           assertGenerationAllowed: async () => {
-            assertCurrentBinding(binding);
+            assertCurrentBinding(binding, true);
             const current = readConnection();
             assertProfileIdentity(current, binding.id);
             assertAntigravityGenerationAllowed({ ...current, authDisconnected: disconnected(current, binding.id) });
@@ -338,14 +356,40 @@ function createAntigravityAgent(
     },
   });
 
+  const managedRuntime = (config: Connection) => {
+    const binary = config.binaryPath;
+    if (config.enabled !== true || typeof binary !== 'string' || typeof config.managedRelease !== 'string'
+      || !/^[a-f0-9]{128}$/.test(config.managedRelease) || typeof config.managedFingerprint !== 'string') return undefined;
+    const directory = path.dirname(binary);
+    try {
+      ownerDirectory(managedRoot);
+      if (path.dirname(directory) !== fs.realpathSync(managedRoot)) return undefined;
+      ownerDirectory(directory);
+      const version = /^(\d{1,8}\.\d{1,8}\.\d{1,8})-([a-z0-9_]+)-[a-z0-9]+$/i.exec(path.basename(directory));
+      if (!version || version[2] !== platform) return undefined;
+      return { binary, version: version[1], sha512: config.managedRelease, fingerprint: config.managedFingerprint };
+    } catch { return undefined; }
+  };
+  const verifiedManagedRuntime = (config: Connection) => {
+    const runtime = managedRuntime(config);
+    try {
+      if (runtime && assertVerifiedAntigravityBinary(runtime.binary) === runtime.fingerprint) return runtime;
+    } catch { /* The runtime can be repaired from Settings. */ }
+    return undefined;
+  };
+  let latestRelease: Release | undefined;
+  let nextReleaseCheck = 0;
+  let releaseCheck: Promise<Release | undefined> | undefined;
   const read = (): AntigravityAccountsView => {
     const config = readConnection();
     const active = activeId(config);
-    let configured = false;
+    let fingerprint: string | undefined;
     if (config.enabled === true && typeof config.binaryPath === 'string' && path.isAbsolute(config.binaryPath)) {
-      try { assertVerifiedAntigravityBinary(config.binaryPath); configured = true; } catch { /* Offer manual configuration. */ }
+      try { fingerprint = assertVerifiedAntigravityBinary(config.binaryPath); } catch { /* Offer manual configuration. */ }
     }
+    const configured = fingerprint !== undefined;
     const connected = configured && active !== null && !disconnected(config, active) && antigravityConnected();
+    const runtime = configured ? managedRuntime(config) : undefined;
     const cachedUsage = connected && active !== null && lastUsage && lastUsage.id === active && lastUsage.version === version
       ? lastUsage.buckets
       : undefined;
@@ -358,6 +402,13 @@ function createAntigravityAgent(
         const expected = profileIdentity(config, id);
         return { id, identity: !expected || identityDigest(identity) === expected ? identity : undefined };
       }),
+      ...(runtime && runtime.fingerprint === fingerprint ? { runtime: {
+        version: runtime.version,
+        ...(latestRelease ? {
+          latestVersion: latestRelease.version,
+          updateAvailable: isNewerRelease(latestRelease.version, runtime.version),
+        } : {}),
+      } } : {}),
       ...(cachedUsage !== undefined ? { usage: cachedUsage } : {}),
     };
   };
@@ -428,15 +479,16 @@ function createAntigravityAgent(
     catch (error) { fs.renameSync(temporary, directory); throw error; }
     await fs.promises.rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   };
-  const configureRuntime = async (binaryPath: string, managedRelease?: string): Promise<void> => {
+  const probeRuntime = async (binaryPath: string, signal?: AbortSignal) => {
     const binary = fs.realpathSync(binaryPath);
-    const fingerprint = assertVerifiedAntigravityBinary(binary);
+    const fingerprint = await verifyAntigravityBinary(binary, signal);
     const assertSameBinary = () => {
       if (assertVerifiedAntigravityBinary(binary) !== fingerprint) throw new Error('ANTIGRAVITY_RUNTIME_CHANGED');
     };
     const probeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cindy-agy-probe-'));
     try {
       const httpsProxy = await resolveAntigravityHttpsProxy();
+      signal?.throwIfAborted();
       assertOwner();
       assertSameBinary();
       await probeAntigravityRuntime(spawnAcp(binary, antigravitySubscriptionArgs(probeDir), probeDir, {
@@ -448,6 +500,10 @@ function createAntigravityAgent(
       await fs.promises.rm(probeDir, { recursive: true, force: true });
     }
     assertSameBinary();
+    return { binary, fingerprint, assertSameBinary };
+  };
+  type ProbedRuntime = Awaited<ReturnType<typeof probeRuntime>>;
+  const configureRuntime = async ({ binary, fingerprint, assertSameBinary }: ProbedRuntime, managedRelease?: string): Promise<void> => {
     const config = readConnection();
     const previous = activeId(config);
     await quiesce(previous, true);
@@ -463,6 +519,110 @@ function createAntigravityAgent(
       ...(profiles.length === 0 ? { disconnectedProfiles: [id] } : {}),
     });
   };
+  type PreparedRuntime = ProbedRuntime & { stage: string };
+  const downloadRuntime = async (release: Release, signal: AbortSignal): Promise<PreparedRuntime> => {
+    assertOwner();
+    signal.throwIfAborted();
+    ownerDirectory(managedRoot, true);
+    const stage = await fs.promises.mkdtemp(path.join(managedRoot, release.version + '-' + platform + '-'));
+    try {
+      const binary = await downloadAntigravityRelease(outboundFetch, release, platform, stage, signal);
+      assertOwner();
+      ownerDirectory(stage);
+      const runtime = await probeRuntime(binary, signal);
+      signal.throwIfAborted();
+      assertOwner();
+      return { ...runtime, stage };
+    } catch (error) {
+      await fs.promises.rm(stage, { recursive: true, force: true });
+      throw error;
+    }
+  };
+  let updateController = new AbortController();
+  let prepared: { release: Release; result: Promise<PreparedRuntime> } | undefined;
+  const discardPrepared = () => {
+    const old = prepared;
+    prepared = undefined;
+    if (old) void old.result.then(({ stage }) => fs.promises.rm(stage, { recursive: true, force: true })).catch(() => {});
+  };
+  const fetchUpdateRelease = () => {
+    assertOwner();
+    if (releaseCheck) return releaseCheck;
+    if (Date.now() < nextReleaseCheck) return Promise.resolve(latestRelease);
+    const { signal } = updateController;
+    const request = fetchAntigravityRelease(outboundFetch, platform, signal).then(release => {
+      signal.throwIfAborted();
+      assertOwner();
+      if (prepared && (prepared.release.sha512 !== release.sha512 || prepared.release.version !== release.version)) discardPrepared();
+      latestRelease = release;
+      nextReleaseCheck = Date.now() + UPDATE_CHECK_MS;
+      return release;
+    }).catch(() => {
+      if (!signal.aborted) nextReleaseCheck = Date.now() + UPDATE_RETRY_MS;
+      return latestRelease;
+    }).finally(() => { if (releaseCheck === request) releaseCheck = undefined; });
+    return releaseCheck = request;
+  };
+  const prepareUpdate = (release: Release) => {
+    if (prepared?.release.sha512 === release.sha512 && prepared.release.version === release.version) return prepared;
+    discardPrepared();
+    const result = downloadRuntime(release, updateController.signal).catch(error => {
+      if (prepared?.result === result) prepared = undefined;
+      throw error;
+    });
+    return prepared = { release, result };
+  };
+  const cancelRuntimeUpdates = () => {
+    updateController.abort();
+    updateController = new AbortController();
+    releaseCheck = undefined;
+    latestRelease = undefined;
+    nextReleaseCheck = 0;
+    discardPrepared();
+  };
+  const checkUpdate = async (prefetch = false) => {
+    const runtime = managedRuntime(readConnection());
+    if (!runtime) return;
+    const { signal } = updateController;
+    if (await verifyAntigravityBinary(runtime.binary, signal) !== runtime.fingerprint) return;
+    signal.throwIfAborted();
+    const release = await fetchUpdateRelease();
+    signal.throwIfAborted();
+    const current = managedRuntime(readConnection());
+    if (prefetch && current?.binary === runtime.binary && current.sha512 === runtime.sha512
+      && release && isNewerRelease(release.version, runtime.version)) {
+      await prepareUpdate(release).result;
+    }
+  };
+  const activateUpdate = async (expectedVersion: string) => {
+    const previous = verifiedManagedRuntime(readConnection());
+    if (!previous || !isNewerRelease(expectedVersion, previous.version)) return;
+    const { signal } = updateController;
+    const release = await fetchUpdateRelease();
+    signal.throwIfAborted();
+    if (!release || release.version !== expectedVersion) throw new Error('ANTIGRAVITY_UPDATE_CHANGED');
+    const candidate = prepareUpdate(release);
+    const { binary, fingerprint, assertSameBinary, stage } = await candidate.result;
+    signal.throwIfAborted();
+    assertAccountIdle();
+    const config = readConnection();
+    const current = verifiedManagedRuntime(config);
+    if (current?.binary !== previous.binary || current.sha512 !== previous.sha512 || prepared !== candidate) {
+      if (current?.version === release.version && current.sha512 === release.sha512) return;
+      throw new Error('ANTIGRAVITY_UPDATE_CHANGED');
+    }
+    try {
+      ownerDirectory(stage);
+      assertSameBinary();
+    } catch (error) {
+      discardPrepared();
+      throw error;
+    }
+    // Preserve the profile generation and transports. Subsequent spawns read
+    // the new executable, while established tasks keep their verified process.
+    writeConnection({ ...config, binaryPath: binary, managedRelease: release.sha512, managedFingerprint: fingerprint });
+    prepared = undefined;
+  };
   const readUsage = createAntigravityUsageReader(outboundFetch, {
     renew: (signal, assertCurrent) => agent.renewCachedAuthentication(signal, assertCurrent),
     report: diagnostic => {
@@ -476,42 +636,29 @@ function createAntigravityAgent(
       if (getBinding().id !== id) throw new Error('ANTIGRAVITY_CONNECTION_CHANGED');
     },
     async configure(binaryPath) {
-      await mutate(() => configureRuntime(binaryPath));
+      await mutate(async () => configureRuntime(await probeRuntime(binaryPath)));
       return refreshSelection();
     },
     async install() {
+      const existing = readConnection();
+      if (verifiedManagedRuntime(existing) && activeId(existing)) return read();
       await mutate(async () => {
         const controller = new AbortController();
         const unsubscribe = onAppSessionInvalidated(() => controller.abort());
         let stage: string | undefined;
         let activated = false;
         try {
-          const platform = managedAntigravityPlatform();
           const release = await fetchAntigravityRelease(outboundFetch, platform, controller.signal);
           assertOwner();
           const config = readConnection();
-          const managedRoot = path.join(root, 'managed-runtimes', 'antigravity');
-          let verifiedExisting: string | undefined;
-          if (config.enabled === true && config.managedRelease === release.sha512 && typeof config.binaryPath === 'string') {
-            try {
-              ownerDirectory(managedRoot);
-              const managedPath = fs.realpathSync(managedRoot);
-              if (path.dirname(path.dirname(config.binaryPath)) === managedPath) {
-                ownerDirectory(path.dirname(config.binaryPath));
-                if (assertVerifiedAntigravityBinary(config.binaryPath) === config.managedFingerprint) verifiedExisting = config.binaryPath;
-              }
-            } catch { /* Repair a missing or changed managed executable. */ }
-          }
-          if (verifiedExisting) {
-            if (!activeId(config)) await configureRuntime(verifiedExisting, release.sha512);
+          const installed = verifiedManagedRuntime(config);
+          if (installed && !isNewerRelease(release.version, installed.version)) {
+            await configureRuntime(await probeRuntime(installed.binary, controller.signal), installed.sha512);
             return;
           }
-          ownerDirectory(managedRoot, true);
-          stage = await fs.promises.mkdtemp(path.join(managedRoot, release.version + '-' + platform + '-'));
-          const binary = await downloadAntigravityRelease(outboundFetch, release, platform, stage, controller.signal);
-          assertOwner();
-          ownerDirectory(stage);
-          await configureRuntime(binary, release.sha512);
+          const runtime = await downloadRuntime(release, controller.signal);
+          stage = runtime.stage;
+          await configureRuntime(runtime, release.sha512);
           activated = true;
         } finally {
           unsubscribe();
@@ -519,6 +666,14 @@ function createAntigravityAgent(
         }
       });
       return refreshSelection();
+    },
+    async checkUpdate() {
+      await checkUpdate();
+      return read();
+    },
+    async update(expectedVersion) {
+      await activateUpdate(expectedVersion);
+      return read();
     },
     async add() {
       await mutate(async () => {
@@ -609,6 +764,26 @@ function createAntigravityAgent(
       }
     },
   };
+  if (owner !== null) {
+    let timer: NodeJS.Timeout;
+    const backgroundCheck = async () => {
+      if (activeOwnerScopeKey() !== fence) {
+        stop();
+        return;
+      }
+      if (isOwner()) await checkUpdate(true).catch(() => {});
+      if (stopRuntimeUpdates === stop) timer = setTimeout(() => void backgroundCheck(), UPDATE_CHECK_MS).unref();
+    };
+    const unsubscribe = onAppSessionInvalidated(cancelRuntimeUpdates);
+    const stop = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      cancelRuntimeUpdates();
+      if (stopRuntimeUpdates === stop) stopRuntimeUpdates = undefined;
+    };
+    stopRuntimeUpdates = stop;
+    timer = setTimeout(() => void backgroundCheck(), 60_000).unref();
+  }
   return agent;
 }
 

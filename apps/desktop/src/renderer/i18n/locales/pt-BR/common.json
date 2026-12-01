@@ -4538,6 +4538,8 @@
         "hiddenBanner": "Oculto do seletor de modelos neste computador. Os favoritos e as sessões que o usam não são afetados."
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "Atualizar para {{version}}",
         "configure": "Conectar manualmente",
         "install": "Instalar e conectar",
         "update": "Atualizar Antigravity CLI",

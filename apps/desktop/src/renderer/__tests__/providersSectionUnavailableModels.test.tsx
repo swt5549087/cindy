@@ -57,8 +57,8 @@ const {
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    t: (key: string, options?: { count?: number }) =>
-      key === 'settings.providers.models.manage.selected' || key === 'settings.providers.models.modelCount'
+    t: (key: string, options?: { count?: number; version?: string }) =>
+      options?.version ? `${key} ${options.version}` : key === 'settings.providers.models.manage.selected' || key === 'settings.providers.models.modelCount'
         ? `${key}:${options?.count}`
         : key,
     i18n: { language: 'zh-CN' },
@@ -307,7 +307,7 @@ describe('ProvidersSection — 双栏管理', () => {
   // Renderer unit: direct remove button deletes the active Google account cleanly
   // without opening an account menu, no manual update button is shown, and login
   // prompts before installing the CLI when unconfigured.
-  it('deletes the active Google account directly, hides manual update, and confirms install on login', async () => {
+  it('deletes the active Google account, offers only newer CLI releases, and confirms first installation', async () => {
     const providerId = 'google-antigravity-subscription';
     providerSnapshotState.customOverride = {
       id: providerId, name: 'Google AI · Antigravity', source: 'builtin', agents: ['antigravity'],
@@ -319,6 +319,8 @@ describe('ProvidersSection — 双栏管理', () => {
     let accounts: Array<{ id: string; identity?: string }> = [active, spare];
     let activeId: string | null = active.id;
     let configured = true;
+    let version = '1.5.9';
+    let latestVersion = version;
     const api = vi.fn<NonNullable<typeof window.electronAPI.antigravityAccounts>>(async command => {
       if (command.action === 'remove') {
         accounts = accounts.filter(a => a.id !== command.id);
@@ -327,8 +329,12 @@ describe('ProvidersSection — 双栏管理', () => {
         configured = true;
         activeId = 'installed-1';
         accounts = [{ id: 'installed-1' }];
+      } else if (command.action === 'update') {
+        version = command.version;
       }
-      return { configured, connected: false, activeId, accounts };
+      return { configured, connected: false, activeId, accounts,
+        ...(configured ? { runtime: { version, latestVersion, updateAvailable: version !== latestVersion } } : {}),
+      };
     });
     const triggerLogin = vi.fn(async () => ({ authenticated: true }));
     window.electronAPI.antigravityAccounts = api;
@@ -340,8 +346,10 @@ describe('ProvidersSection — 双栏管理', () => {
     } as unknown as typeof window.electronAPI.maker.auth;
     const view = render(<MemoryRouter initialEntries={[`/settings?connect=${providerId}`]}><ProvidersSection /></MemoryRouter>);
     const removeButton = await screen.findByRole('button', { name: 'settings.providers.antigravity.removeAccount' });
-    // Item 4: manual update button is removed.
-    expect(screen.queryByRole('button', { name: 'settings.providers.antigravity.update' })).toBeNull();
+    // Unit: the settings view previously had no managed update action. An
+    // upgrade offer must identify the target, then disappear after activation.
+    expect(screen.queryByRole('button', { name: /settings.providers.antigravity.update/ })).toBeNull();
+    expect(screen.getByText('settings.providers.antigravity.cliVersion 1.5.9')).toBeTruthy();
     // Item 2: primary CTA says login, not long install copy.
     expect(screen.getByRole('button', { name: 'subscriptionAccounts.login' })).toBeTruthy();
 
@@ -360,6 +368,15 @@ describe('ProvidersSection — 双栏管理', () => {
     }));
     await waitFor(() => expect(screen.getByText('spare@example.test')).toBeTruthy());
 
+    latestVersion = '1.5.10';
+    await act(async () => { fireEvent.focus(window); });
+    const upgrade = await screen.findByRole('button', { name: 'settings.providers.antigravity.update 1.5.10' });
+    await act(async () => { fireEvent.click(upgrade); });
+    expect(api).toHaveBeenCalledWith({ action: 'update', version: '1.5.10' }, expect.anything());
+    expect(screen.getByText('settings.providers.antigravity.cliVersion 1.5.10')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /settings.providers.antigravity.update/ })).toBeNull();
+    expect(triggerLogin).not.toHaveBeenCalled();
+
     // Item 2: when CLI is not installed, clicking Login confirms install, then runs install + triggerLogin.
     configured = false;
     activeId = null;
@@ -371,6 +388,7 @@ describe('ProvidersSection — 双栏管理', () => {
     confirmSpy.mockResolvedValueOnce(true);
     render(<MemoryRouter initialEntries={[`/settings?connect=${providerId}`]}><ProvidersSection /></MemoryRouter>);
     const loginButton = await screen.findByRole('button', { name: 'subscriptionAccounts.login' });
+    expect(screen.queryByRole('button', { name: /settings.providers.antigravity.update/ })).toBeNull();
     await act(async () => { fireEvent.click(loginButton); });
     await waitFor(() => expect(confirmSpy).toHaveBeenCalledWith(expect.objectContaining({
       title: 'settings.providers.antigravity.installConfirmTitle',

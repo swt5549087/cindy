@@ -179,6 +179,47 @@ describe('Google quota projection', () => {
     }
   });
 
+  // Unit, createAntigravityUsageReader: alternating single-window model replies
+  // used to drop a live Gemini allowance. The single-response case above cannot
+  // catch this, expiry of an omitted window, or reuse across account identities.
+  it('retains the other Gemini window until it resets or the account changes', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'cindy-test-google-quota-windows-'));
+    const tokenPath = join(directory, 'antigravity-oauth-token');
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const hour = 60 * 60_000;
+    const writeToken = (email: string) => writeFileSync(tokenPath, JSON.stringify({
+      id_token_email: email,
+      token: { access_token: 'fixture-access', expiry: new Date(start + 20 * hour).toISOString() },
+    }), { mode: 0o600 });
+    const bucket = (remainingFraction: number, reset: number) => ({
+      modelId: 'gemini-pro', remainingFraction, resetTime: new Date(start + reset).toISOString(),
+    });
+    let reply = bucket(0.75, 9 * hour);
+    const fetcher = vi.fn<typeof fetch>(async url => Response.json(
+      String(url).endsWith(':loadCodeAssist') ? { cloudaicompanionProject: 'project' }
+        : String(url).endsWith(':retrieveUserQuotaSummary') ? { groups: [] } : { buckets: [reply] },
+    ));
+    const read = createAntigravityUsageReader(fetcher);
+    const readProfile = () => read(tokenPath, 1, new AbortController().signal, () => {});
+    try {
+      writeToken('first@example.test');
+      expect(await readProfile()).toMatchObject([{ primary: null, secondary: { usedPercent: 25 } }]);
+      clock.mockReturnValue(start + 4 * 60_000);
+      reply = bucket(0.5, hour);
+      expect(await readProfile()).toMatchObject([{ primary: { usedPercent: 50 }, secondary: { usedPercent: 25 } }]);
+      clock.mockReturnValue(start + 5 * hour);
+      reply = bucket(0.25, 9 * hour);
+      expect(await readProfile()).toMatchObject([{ primary: null, secondary: { usedPercent: 75 } }]);
+      writeToken('second@example.test');
+      reply = bucket(0.5, 6 * hour);
+      expect(await readProfile()).toMatchObject([{ primary: { usedPercent: 50 }, secondary: null }]);
+    } finally {
+      clock.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   // Unit: a failed model request must preserve the usable summary. Existing
   // error coverage only fails the summary itself, where no fresh data exists.
   it('preserves the Claude summary and reports only the status when model quota fails', async () => {

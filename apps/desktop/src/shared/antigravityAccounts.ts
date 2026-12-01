@@ -5,7 +5,8 @@ export const ANTIGRAVITY_SUBSCRIPTION_PROVIDER_ID = 'google-antigravity-subscrip
 export const ANTIGRAVITY_ACCOUNT_BUSY = 'ANTIGRAVITY_ACCOUNT_BUSY';
 
 export type AntigravityAccountCommand =
-  | { action: 'read' | 'install' | 'configure' | 'add' | 'usage' }
+  | { action: 'read' | 'install' | 'configure' | 'add' | 'usage' | 'checkUpdate' }
+  | { action: 'update'; version: string }
   | { action: 'select' | 'remove'; id: string };
 
 export interface AntigravityOwnerScope {
@@ -22,6 +23,7 @@ export interface AntigravityAccountsView {
   connected: boolean;
   activeId: string | null;
   accounts: Array<{ id: string; identity?: string }>;
+  runtime?: { version: string; latestVersion?: string; updateAvailable?: boolean };
   usage?: SubscriptionCodexUsageBucket[];
 }
 

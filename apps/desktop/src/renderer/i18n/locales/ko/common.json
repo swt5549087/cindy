@@ -4439,6 +4439,8 @@
         "hiddenBanner": "이 컴퓨터의 모델 선택기에서 숨겨져 있습니다. 즐겨찾기와 사용 중인 세션에는 영향이 없습니다."
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "{{version}} 업데이트",
         "configure": "수동 연결",
         "install": "설치 및 연결",
         "update": "Antigravity CLI 업데이트",

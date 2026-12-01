@@ -22,6 +22,10 @@ export function registerAntigravityAccountsIpc(): void {
     try {
       if (command.action === 'read') return accounts.read();
       if (command.action === 'usage') return await accounts.usage();
+      if (command.action === 'checkUpdate') return await accounts.checkUpdate();
+      if (command.action === 'update' && typeof command.version === 'string' && /^\d{1,8}\.\d{1,8}\.\d{1,8}$/.test(command.version)) {
+        return await accounts.update(command.version);
+      }
       const result = await (async () => {
         if (command.action === 'install') return accounts.install();
         if (command.action === 'configure') {

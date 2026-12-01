@@ -4439,6 +4439,8 @@
         "hiddenBanner": "已隱於此機模型之選。所藏與方用之差事皆不受其擾。"
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "升至 {{version}}",
         "configure": "手動連接",
         "install": "一鍵安裝並連線",
         "update": "更新 Antigravity CLI",

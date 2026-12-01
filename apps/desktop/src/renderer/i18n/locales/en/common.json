@@ -4482,6 +4482,8 @@
         "hiddenBanner": "Hidden from the model picker on this computer. Favorites and sessions that use it are unaffected."
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "Update to {{version}}",
         "configure": "Connect manually",
         "install": "Install and connect",
         "update": "Update Antigravity CLI",

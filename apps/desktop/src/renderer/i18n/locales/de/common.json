@@ -4482,6 +4482,8 @@
         "hiddenBanner": "In der Modellauswahl auf diesem Computer ausgeblendet. Favoriten und Sitzungen, die ihn verwenden, sind nicht betroffen."
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "Auf {{version}} aktualisieren",
         "configure": "Manuell verbinden",
         "install": "Installieren und verbinden",
         "update": "Antigravity CLI aktualisieren",

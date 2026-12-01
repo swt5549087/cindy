@@ -90,7 +90,7 @@ function hasGeminiGroup(raw: unknown): boolean {
   });
 }
 
-function parseGeminiModelQuota(raw: unknown, now: number): SubscriptionCodexUsageBucket | undefined {
+function parseGeminiModelQuota(raw: unknown, now: number, previous?: SubscriptionCodexUsageBucket): SubscriptionCodexUsageBucket | undefined {
   const { buckets } = record(raw);
   if (!Array.isArray(buckets)) return undefined;
   const models = buckets.flatMap(value => {
@@ -101,10 +101,16 @@ function parseGeminiModelQuota(raw: unknown, now: number): SubscriptionCodexUsag
     if (!Number.isFinite(remainingMs) || remainingMs <= 0 || remainingMs > WEEKLY_WINDOW_MINUTES * 60_000) return [];
     // The model endpoint only supplies a reset time. A reset beyond five
     // hours cannot be a session window; shorter unlabeled resets are estimates.
-    return [{ ...bucket, window: remainingMs > SESSION_WINDOW_MINUTES * 60_000 ? 'weekly' : 'session' }];
+    const knownWeeklyReset = previous?.secondary?.resetsAt === Math.floor(reset / 1000);
+    return [{ ...bucket, window: knownWeeklyReset || remainingMs > SESSION_WINDOW_MINUTES * 60_000 ? 'weekly' : 'session' }];
   });
   const [group] = parseAntigravityQuota({ groups: [{ displayName: 'Gemini Models', buckets: models }] }, now);
-  return group && { ...group, limitId: 'gemini-models' };
+  const live = previous && clearExpiredWindows(previous, now);
+  return group ? {
+    ...group, limitId: 'gemini-models',
+    primary: group.primary ?? live?.primary ?? null,
+    secondary: group.secondary ?? live?.secondary ?? null,
+  } : undefined;
 }
 
 type Stage = 'load-project' | 'read-quota' | 'read-model-quota';
@@ -124,13 +130,16 @@ type ProfileRead = {
   inFlight?: Promise<void>;
 };
 
-function stillCurrentWindows(buckets: SubscriptionCodexUsageBucket[], now: number): SubscriptionCodexUsageBucket[] {
+function clearExpiredWindows(bucket: SubscriptionCodexUsageBucket, now: number): SubscriptionCodexUsageBucket {
   const keep = (window: SubscriptionCodexUsageBucket['primary']) =>
     window?.resetsAt && window.resetsAt * 1000 > now ? window : null;
+  return { ...bucket, primary: keep(bucket.primary), secondary: keep(bucket.secondary) };
+}
+
+function nonemptyQuota(buckets: SubscriptionCodexUsageBucket[]): SubscriptionCodexUsageBucket[] {
   // Keep the group names so a fully reset Gemini group cannot promote
   // another model family's live window to the main Gemini readout.
-  const current = buckets.map(bucket => ({ ...bucket, primary: keep(bucket.primary), secondary: keep(bucket.secondary) }));
-  return current.some(bucket => bucket.primary || bucket.secondary) ? current : [];
+  return buckets.some(bucket => bucket.primary || bucket.secondary) ? buckets : [];
 }
 
 /** Coalesce renewals and queries across settings and the status card. */
@@ -164,8 +173,8 @@ export function createAntigravityUsageReader(fetcher: QuotaFetcher = fetch, {
       const latest = entry.latest;
       if (!latest) return [];
       return latest.fileVersion === token.fileVersion && latest.until > at && token.expiresAt > at + TOKEN_EXPIRY_MARGIN_MS
-        ? latest.buckets
-        : stillCurrentWindows(latest.buckets, at);
+        ? nonemptyQuota(latest.buckets.map(bucket => bucket.limitId === 'gemini-models' ? clearExpiredWindows(bucket, at) : bucket))
+        : nonemptyQuota(latest.buckets.map(bucket => clearExpiredWindows(bucket, at)));
     };
     if (!entry.inFlight && (entry.serverRetryUntil ?? 0) <= now
       && (entry.latest?.fileVersion !== initial.fileVersion || entry.latest.until <= now
@@ -249,11 +258,16 @@ export function createAntigravityUsageReader(fetcher: QuotaFetcher = fetch, {
 
           const modelResponse = await request('read-model-quota', MODEL_QUOTA_URL, { project });
           assertToken();
+          const modelReadAt = Date.now();
+          const previous = token.identity || entry.latest?.fileVersion === token.fileVersion
+            ? entry.latest?.buckets.find(bucket => bucket.limitId === 'gemini-models')
+            : undefined;
           if (modelResponse !== null) {
-            const gemini = parseGeminiModelQuota(modelResponse, Date.now());
+            const gemini = parseGeminiModelQuota(modelResponse, modelReadAt, previous);
             if (gemini) return [...buckets, gemini];
             fail({ reason: 'missing-fields', stage: 'read-model-quota' });
           }
+          if (previous && buckets.length) return [...buckets, clearExpiredWindows(previous, modelReadAt)];
           return buckets.length ? buckets : null;
         };
         const buckets = await readQuota().catch(error => {

@@ -4439,6 +4439,8 @@
         "hiddenBanner": "このコンピューターのモデル選択で非表示になっています。お気に入りや使用中のセッションには影響しません。"
       },
       "antigravity": {
+        "cliVersion": "Antigravity CLI {{version}}",
+        "update": "{{version}} に更新",
         "configure": "手動で接続",
         "install": "インストールして接続",
         "update": "Antigravity CLI を更新",
