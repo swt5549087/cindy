@@ -9,7 +9,7 @@ vi.mock('electron', () => ({
 }));
 
 vi.mock('../../appSessionState.js', () => ({
-  activeOwnerScopeKey: () => 'owner:test',
+  activeOwnerScopeKey: () => 'test-owner',
   isAppSessionBoundaryPending: () => false,
   ownerScopedUserDataPath: (...parts: string[]) => ['/tmp/xdt-test-user-data', ...parts].join('/'),
 }));
@@ -40,6 +40,7 @@ function createLocalDb(): Database.Database {
       status TEXT NOT NULL DEFAULT 'active',
       orca_role TEXT,
       orca_remote_lead TEXT,
+      created_by_session TEXT,
       user_send_at INTEGER,
       agent_kind TEXT NOT NULL DEFAULT 'cc',
       parent_session_id TEXT,
@@ -58,7 +59,7 @@ function createLocalDb(): Database.Database {
       cleared_at INTEGER,
       pinned_at INTEGER,
       hidden_at INTEGER,
-      snoozed_until INTEGER, snoozed_at INTEGER,
+      snoozed_until INTEGER, snoozed_at INTEGER, archived_at INTEGER,
       summary TEXT,
       provider_id TEXT,
       forked_at_message_id TEXT,

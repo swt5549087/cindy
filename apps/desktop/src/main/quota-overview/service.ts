@@ -50,6 +50,7 @@ import { getSessionRowSnapshot } from '../localDb/ipc/sessions.js';
 import { createLogger } from '../logger.js';
 import { getDesktopProviderService } from '../maker-host/createDesktopProviderService.js';
 import { getAntigravityAccounts, onAntigravityQuotaChanged } from '../maker-host/antigravity-host.js';
+import { onPluginEngineAccountsChanged, readPluginEnginePoolView } from '../plugin-engine-accounts/runtime.js';
 import { readPluginHarnessUsage } from '../cindy-brain/pluginHarnesses.js';
 import { listPluginEngineViews, onPluginEnginesChanged } from '../maker-ipc/pluginEnginesIpc.js';
 import { readKimiCodingAccountUsage, readOpenCodeGoAccountUsage, readZhipuCodingPlanAccountUsage } from '../maker-host/provider-account-usage.js';
@@ -63,6 +64,7 @@ import {
   triggerXaiSubscriptionUsageRefresh,
 } from '../maker-ipc/usage.js';
 import { serverApiFetch } from '../serverApiClient.desktop.js';
+import { isCreditUsageRateLimited } from '../model-access/creditUsageRateLimit.js';
 import { observeClaudeAccountUsage, readClaudeAccountUsageRevision, readClaudeAccountUsageSnapshot, triggerClaudeAccountUsageRefresh } from '../usage/claudeAccountUsage.js';
 import { currentLedgerCurrency } from '../usage/ledgerCurrency.js';
 import { readUsageHistory, type UsageHistoryPayload } from '../usage/usageHistory.js';
@@ -330,9 +332,10 @@ export class QuotaOverviewService {
           if (provider.subscriptionPoolAlias || provider.subscriptionPool || provider.subscriptionAccountPool
             || (isSubscriptionProvider(provider.id) && readPool(provider.id))) continue;
           const kind = providerWeeklyQuotaSource(provider);
-          if (kind === 'codex') triggerCodexAccountUsageRefresh(provider.id);
-          else if (kind === 'claude') triggerClaudeSubscriptionUsageRefresh(provider.id);
-          else if (kind === 'xai') triggerXaiSubscriptionUsageRefresh(provider.id);
+          const source = force ? 'manual' : 'poll';
+          if (kind === 'codex') triggerCodexAccountUsageRefresh(provider.id, { source });
+          else if (kind === 'claude') triggerClaudeSubscriptionUsageRefresh(provider.id, { source });
+          else if (kind === 'xai') triggerXaiSubscriptionUsageRefresh(provider.id, { source });
           else if (kind === 'antigravity') void getAntigravityAccounts()?.usage().catch(() => undefined);
         }
       })
@@ -351,14 +354,17 @@ export class QuotaOverviewService {
     this.started = true;
     this.currentSettings = readMenubarSettings();
     this.usageOwnerId = getActiveAppSession().dataOwnerId;
+    const accountsChanged = () => {
+      this.accountsRevision += 1;
+      this.scheduleRebuild();
+    };
     this.disposers.push(
       observeUsageChanges(() => this.scheduleRebuild()),
       onAntigravityQuotaChanged(() => this.scheduleRebuild()),
-      onSubscriptionAccountsChanged(() => {
-        this.accountsRevision += 1;
-        this.scheduleRebuild();
-      }),
+      onSubscriptionAccountsChanged(accountsChanged),
+      onPluginEngineAccountsChanged(accountsChanged),
       onPluginEnginesChanged(() => {
+        this.accountsRevision += 1;
         this.pluginUsage.clear();
         this.scheduleRebuild();
       }),
@@ -541,6 +547,7 @@ export class QuotaOverviewService {
       now: Date.now,
       listProviders: () => getDesktopProviderService().listProviders({ allowSideEffects: false }),
       listPluginEngines: () => listPluginEngineViews(),
+      readPluginEnginePool: (providerId) => readPluginEnginePoolView(providerId, undefined, force),
       readPluginEngineUsage: (key) => this.readPluginUsage(key, force, nowMs),
       readSubscriptionPool: (providerId) => force ? refreshSubscriptionPool(providerId, true) : readSubscriptionPool(providerId),
       readKimi: (providerId) => readKimiCodingAccountUsage({ providerId, forceRefresh: force }),
@@ -722,7 +729,9 @@ export class QuotaOverviewService {
     }
     const readOwner = `${ownerId ?? ''}:${force ? 'force' : 'cached'}`;
     try {
-      const value = await inFlight.run(readOwner, () => readPluginHarnessUsage(key));
+      const value = await inFlight.run(readOwner, () =>
+        force ? readPluginHarnessUsage(key, undefined, { force: true }) : readPluginHarnessUsage(key),
+      );
       if (getActiveAppSession().dataOwnerId !== ownerId) return null;
       this.pluginUsage.set(key, { ownerId, value, readAtMs: Date.now() });
       return value;
@@ -748,7 +757,8 @@ export class QuotaOverviewService {
     if (!user) return null;
     if (user.membershipKind === 'org') return auth.dataOwnerId ? `quota:cloud:${auth.dataOwnerId}:${auth.ownerGeneration}:${readClaudeAccountUsageRevision()}` : null;
     if (user.membershipKind !== 'personal') return null;
-    return `${user.id}:${CURRENT_CINDY_REGION}`;
+    return JSON.stringify([auth.dataOwnerId, auth.ownerGeneration, user.id, authManager.getActiveAuthRealm(), CURRENT_CINDY_REGION,
+      getClientEndpoint('modelAccessApiBaseUrl')]);
   }
 
   private async readBalance(force: boolean, nowMs: number): Promise<MenubarBalanceReading | null> {
@@ -820,6 +830,8 @@ export class QuotaOverviewService {
         pools = totals.reduce((sum, total) => sum + Number(total), 0);
       }
     } catch (error) {
+      if (this.balanceAccountKey() !== accountKey) return null;
+      if (isCreditUsageRateLimited(error)) throw error;
       log.info('credit usage unavailable, falling back to balance', { error: errorMessage(error) });
       const balance = projectModelAccessBalance(await serverApiFetch<unknown>('/api/model-access/balance', options));
       available = Number(balance.available);

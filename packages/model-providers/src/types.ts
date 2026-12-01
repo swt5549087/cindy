@@ -193,6 +193,8 @@ export type OAuthProviderDescriptor =
 export interface RoutingDescriptor {
   /** Native agent protocol; never convert to an HTTP model request. */
   transport?: "acp";
+  /** Originating BYOK preset, available even when this runtime contains no models. */
+  catalogPresetId?: string;
   /** Verified public connection preset for aggregate usage reporting. */
   usagePresetId?: string;
   modelInterface?: ModelInterfaceSnapshot;
@@ -341,6 +343,8 @@ export interface CatalogModel {
   nativeApis?: import("./modelAccessBean.js").ModelNativeApi[] | null;
   /** Catalog-recommended engine for this source and model (Registry `recommendedAgents`). */
   recommendedAgent?: AgentKind;
+  /** This engine is the silent switch target in the current Cindy AI model directory. */
+  silentSwitch?: true;
   /** Same-provider display-only pricing; never inherited through public model metadata. */
   displayPricing?: ModelDisplayPricing;
   currency?: 'USD' | 'CNY';
@@ -591,7 +595,7 @@ export interface Provider {
   name: string;
   /** 内置 / 用户自定义 / 企业下发。企业连接走自定义路由，但不能当个人连接编辑。 */
   source: ProviderSource;
-  /** Server-sanitized BYOK artwork, exposed by ProviderView to the owner. */
+  /** Owner-only display artwork: sanitized organization SVG or a small user connection PNG data URL. */
   customIcon?: string;
   /** ★这家能用在哪些 agent；决定它出现在哪个 agent 的来源列表里 + 路由按哪个 agent 取。 */
   agents: AgentKind[];
