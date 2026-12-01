@@ -1,3 +1,38 @@
+import fs from 'node:fs';
+import { NATIVE_SCHEDULE_DISABLED } from '@cindy/maker-core/agents/antigravity';
+import { atomicWriteFileSync, readAtomicFileSync } from '../utils/atomicWriteFile.js';
+
+/** Install a pre-execution denial in the gemini directory owned by Cindy.
+ * CLI permission lists cover shell and MCP tools but do not cover native timers.
+ */
+export function installAntigravityScheduleHook(hooksPath: string): void {
+  for (const file of [hooksPath, `${hooksPath}.bak`]) {
+    const stats = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stats && (!stats.isFile() || stats.nlink !== 1 || stats.size > 1024 * 1024)) {
+      throw new Error('ANTIGRAVITY_HOOKS_INVALID');
+    }
+  }
+  const existing: unknown = JSON.parse(readAtomicFileSync(hooksPath) ?? '{}');
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) throw new Error('ANTIGRAVITY_HOOKS_INVALID');
+  const hooks = existing as Record<string, unknown>;
+
+  const denial = JSON.stringify({
+    decision: 'deny',
+    reason: NATIVE_SCHEDULE_DISABLED,
+  });
+  // The CLI runs hooks through cmd /s /c on Windows. Its built-in echo
+  // preserves the JSON quotes and avoids resolving a program in the workspace.
+  const command = process.platform === 'win32'
+    ? `echo ${denial}`
+    : `printf '%s\\n' '${denial}'`;
+  const group = 'cindy-antigravity-native-schedule';
+  const policy = {
+    PreToolUse: [{ matcher: '^schedule$', hooks: [{ type: 'command', command, timeout: 5 }] }],
+  };
+  if (JSON.stringify(hooks[group]) === JSON.stringify(policy)) return;
+  atomicWriteFileSync(hooksPath, `${JSON.stringify({ ...hooks, [group]: policy }, null, 2)}\n`);
+}
+
 /** Defaults follow the official Antigravity CLI settings schema.
  * The CLI removes keys equal to defaults when saving. Reject overrides and bad types.
  * The host admits only a signature-verified CLI that speaks personal OAuth ACP.

@@ -102,8 +102,22 @@ it.runIf(runtime.supportsAntigravityRuntime())(
           },
         };
       });
-      const options = { workingDir: directory, providerId: 'google-antigravity-subscription', model: 'gemini-test' };
+      // Unit, startSession → CLI launch: older profiles have no native timer
+      // guard. Before spawning, recover any hooks left in the atomic backup
+      // and add the exact native matcher without covering MCP scheduler calls.
+      const pathFromLogin = spawn.mock.lastCall![1];
+      const hookPath = path.join(pathFromLogin[pathFromLogin.indexOf('--gemini-dir') + 1], 'config', 'hooks.json');
+      await fs.mkdir(path.dirname(hookPath), { recursive: true });
+      await fs.writeFile(`${hookPath}.bak`, JSON.stringify({ custom: { enabled: false } }));
+      const options = { workingDir: directory, providerId: 'google-antigravity-subscription', model: 'gemini-test', permissionMode: 'bypassPermissions' as const };
       const oldSession = await agy.startSession(options);
+      const hooks = JSON.parse(await fs.readFile(hookPath, 'utf8'));
+      expect(hooks.custom).toEqual({ enabled: false });
+      const [hook] = hooks['cindy-antigravity-native-schedule'].PreToolUse;
+      const matcher = new RegExp(hook.matcher);
+      expect(matcher.test('schedule')).toBe(true);
+      expect(matcher.test('mcp_cindy_scheduler_schedule_create')).toBe(false);
+      expect(spawn.mock.lastCall?.[1]).toContain('--dangerously-skip-permissions');
 
       release.mockResolvedValue({ version: '1.5.10', url: 'test', sha512: 'b'.repeat(128) });
       expect(await accounts.checkUpdate()).toMatchObject({ runtime: { version: '1.5.9', latestVersion: '1.5.10', updateAvailable: true } });

@@ -316,6 +316,76 @@ describe('AntigravityAgent native Cindy contract', () => {
     expect(h.sent.find(x => x.method === 'session/prompt')?.params).toMatchObject({ prompt: [{ type: 'text', text: 'hello' }] });
     await handle.close();
   });
+  // Unit, AntigravityAgent.startSession → send: a native timer that survives
+  // the executable's policy can keep the prompt open and block queued input.
+  // Existing tests always complete the schedule or the prompt. Leave both
+  // pending, while a host scheduler call uses the same ACP event stream.
+  it('retires a CLI stuck on native schedule without cancelling host scheduler calls', async () => {
+    vi.useFakeTimers();
+    const h = setup(false, true);
+    await h.session.close();
+    const replacement = setup();
+    await replacement.session.close();
+    const close = vi.spyOn(h.transport, 'close');
+    const { agent, connect } = makeAgent(h);
+    connect.mockResolvedValueOnce({ transport: h.transport, assertSubscriptionOnly: h.policy })
+      .mockResolvedValueOnce({ transport: replacement.transport, assertSubscriptionOnly: replacement.policy });
+    const handle = await agent.startSession({ workingDir: '/workspace', providerId: 'google-antigravity-subscription', model: 'gemini-test', permissionMode: 'bypassPermissions' });
+    try {
+      const events = handle.events()[Symbol.asyncIterator]();
+      await handle.send({ type: 'user', content: 'Arrange a follow-up' });
+      const update = (data: AcpRecord) => h.inbound({ method: 'session/update', params: { sessionId: 'native-1', update: data } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'host', name: 'mcp_cindy_scheduler_schedule_create', status: 'in_progress' });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(handle.isTurnRunning?.()).toBe(true);
+      expect(h.sent.some(request => request.method === 'session/cancel')).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'host', status: 'completed' });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'native', title: 'Run schedule', status: 'in_progress' });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(handle.isTurnRunning?.()).toBe(false);
+      expect(h.sent.filter(request => request.method === 'session/cancel')).toHaveLength(1);
+      expect(close).toHaveBeenCalledOnce();
+      const received = [];
+      for (let i = 0; i < 8; i++) received.push((await events.next()).value);
+      expect(received).toContainEqual(expect.objectContaining({
+        type: 'tool_result_full', data: { toolUseId: 'native', isError: true, fullText: expect.stringContaining('cindy_scheduler') },
+      }));
+      await handle.send({ type: 'user', content: 'Continue with the queued request' });
+      expect(replacement.sent.map(request => request.method)).toContain('session/load');
+      expect(replacement.sent.map(request => request.method).filter(method => method === 'session/prompt')).toHaveLength(1);
+    } finally {
+      await handle.close();
+      vi.useRealTimers();
+    }
+  });
+
+  // Unit, startSession → ACP permission: an explicit allow still lets host
+  // MCP run. The generic approval path alone used to allow native schedule.
+  it('rejects native schedule permission and routes host schedule_create through the resolver', async () => {
+    const h = setup();
+    await h.session.close();
+    const { agent } = makeAgent(h);
+    const handle = await agent.startSession({ workingDir: '/workspace', providerId: 'google-antigravity-subscription', model: 'gemini-test' });
+    try {
+      const resolver = vi.fn(async () => ({ kind: 'permission', behavior: 'allow' } as const));
+      handle.setInteractionResolver!(resolver);
+      for (const [id, name] of [[91, 'schedule'], [92, 'mcp_cindy_scheduler_schedule_create']] as const) {
+        h.inbound({ id, method: 'session/request_permission', params: {
+          sessionId: 'native-1',
+          toolCall: { toolCallId: name, name, title: name },
+          options: [{ kind: 'allow_once', optionId: 'yes' }, { kind: 'reject_once', optionId: 'no' }],
+        } });
+      }
+      await vi.waitFor(() => expect(h.sent.filter(frame => frame.id === 91 || frame.id === 92)).toHaveLength(2), { interval: 1 });
+      expect(h.sent.find(frame => frame.id === 91)?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } });
+      expect(h.sent.find(frame => frame.id === 92)?.result).toEqual({ outcome: { outcome: 'selected', optionId: 'yes' } });
+      expect(resolver).toHaveBeenCalledOnce();
+    } finally {
+      await handle.close();
+    }
+  });
+
   // Unit: native terminal tool_call must close the same card as tool_call_update.
   // The latter was the only form covered, leaving background work open after a valid reply.
   it.each(['tool_call', 'tool_call_update'])('delivers and finalizes a wake after the prompt reply with terminal %s', async (terminalUpdate) => {

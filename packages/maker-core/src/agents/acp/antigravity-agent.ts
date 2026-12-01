@@ -17,6 +17,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const BACKGROUND_IDLE_MS = 2_000;
+const NATIVE_SCHEDULE_GRACE_MS = 3_000;
 const CANCEL_GRACE_MS = 15_000;
 const RECENT_TOOL_RESULTS_LIMIT = 512;
 const COMMAND_WAKE_LIMIT = 3;
@@ -25,6 +26,11 @@ const COMMAND_WAKE_WINDOW_MS = 30 * 60_000;
 const COMMAND_WAKE_GRACE_MS = 2_000;
 const COMMAND_WAKE_TEXT = '[Cindy background command completed] A background command from this task has finished. Check its result and continue any remaining work from the current request.';
 const COMMAND_WAKE_NATIVE_STREAM_BUSY = Symbol('command-wake-native-stream-busy');
+export const NATIVE_SCHEDULE_DISABLED = 'Antigravity schedule is disabled in Cindy. Use cindy_scheduler for timers or rely on the send_to_session Watchdog for handoffs.';
+
+function isNativeSchedule(tool: { name?: unknown; title?: unknown }): boolean {
+  return tool.name === 'schedule' || (!tool.name && tool.title === 'Run schedule');
+}
 
 /** Validate the selected executable's protocol without loading a user session or authenticating. */
 export async function probeAntigravityRuntime(transport: AcpTransport, cwd: string): Promise<void> {
@@ -59,6 +65,7 @@ interface OpenAntigravityTool {
   outputHash?: string;
   nativeCommand?: true;
   nativeSchedule?: true;
+  scheduleGuard?: ReturnType<typeof setTimeout>;
   daemon?: true;
   nativeExitTaskId?: string;
 }
@@ -449,6 +456,7 @@ export class AntigravityAgent extends BaseAgent {
       if (!call) return;
       const { background } = call;
       openTools.delete(toolUseId);
+      if (call.scheduleGuard) clearTimeout(call.scheduleGuard);
       unwatchCommandCall(toolUseId);
       settledTools.set(toolUseId, { background, awaitingOutput });
       if (settledTools.size > RECENT_TOOL_RESULTS_LIMIT) {
@@ -547,7 +555,7 @@ export class AntigravityAgent extends BaseAgent {
             emit('tool_use', { toolUseId, ...parseMessageToolUse({ role: 'tool_use', toolUseId, content }) }, background, tool.name);
           }
           if (tool.name === 'run_command') call.nativeCommand = true;
-          if (tool.name === 'schedule' || (!tool.name && tool.title === 'Run schedule')) call.nativeSchedule = true;
+          if (isNativeSchedule(tool)) call.nativeSchedule = true;
           const input = record(tool.rawInput);
           if (input.is_daemon === true || input.IsDaemon === true) {
             call.daemon = true;
@@ -559,6 +567,22 @@ export class AntigravityAgent extends BaseAgent {
             finishTool(toolUseId, fullText, isError, !fullText);
             markCommandCompleted(toolUseId);
             return;
+          }
+          if (call.nativeSchedule && !call.background && !call.scheduleGuard) {
+            // Give the CLI's PreToolUse rejection time to finish normally.
+            // If a native timer still owns the prompt, stop this ACP process
+            // so it cannot wake the abandoned turn later.
+            call.scheduleGuard = setTimeout(() => {
+              if (closed || !promptDispatched || openTools.get(toolUseId)?.background !== false || current !== connection) return;
+              usable = false;
+              cancelPendingBackgroundWake();
+              finishTool(toolUseId, NATIVE_SCHEDULE_DISABLED, true);
+              try { session.cancel(); } catch { /* The transport may already be closing. */ }
+              void retireSession().catch(() => {
+                thisAgent.deps.logger.warn('ACP cleanup pending after native schedule', { code: 'ACP_PROCESS_EXIT_UNCONFIRMED' });
+              });
+            }, NATIVE_SCHEDULE_GRACE_MS);
+            call.scheduleGuard.unref?.();
           }
           if (call.background && call.nativeCommand && !call.nativeExitTaskId) watchCommandCall(toolUseId);
           const started = tool.status === 'in_progress' && call.status !== 'in_progress';
@@ -574,6 +598,7 @@ export class AntigravityAgent extends BaseAgent {
         }
       },
       async requestPermission(input, signal) {
+        if (isNativeSchedule(input)) return false;
         const decision = await resolver({ kind: 'permission', requestId: `acp-${String(input.toolCallId)}`, toolUseId: String(input.toolCallId), toolName: String(input.title ?? input.kind ?? 'Antigravity'), input: record(input.rawInput), title: String(input.title ?? 'Antigravity') }, signal);
         return decision.kind === 'permission' && decision.behavior === 'allow';
       },

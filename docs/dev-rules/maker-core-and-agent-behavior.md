@@ -814,8 +814,11 @@ sessionRunningRetry 就停。每次因 replacement 关闭而重新入队都计�
   缺少可信退出事件的任务不触发补唤醒。
 - **父任务回执**：已绑定父任务的派发轮次结束时，如果 Claude SDK 还有后台工作或 Antigravity ACP
   还有未结束的后台工具，保留原派发身份并等待对应任务的终态。进程退出或原生 Query 被替换后，按
-  中断回传。Antigravity 的 `schedule` 可能不提供配对终态，因此先回传等待状态。已确认的长驻服务
+  中断回传。已有 Antigravity 原生 `schedule` 事件可能没有配对终态，因此先回传等待状态。已确认的长驻服务
   不延后回执。Antigravity ACP 无法确认进程内没有定时器或脱离的子任务，因此禁止自动闲置回收。
+- **Antigravity 定时器**：Desktop 在托管 CLI profile 加载 `PreToolUse`，只拒绝原生 `schedule`。
+  如果该调用仍占住 ACP 回合，取消回合并关闭当前 ACP 进程，下次输入恢复原生会话。延时任务走
+  宿主 `cindy_scheduler`，跨任务交接使用 `send_to_session` 的宿主 Watchdog。
 - **边界**：命令结束到自动续跑那一轮开始之间保留 5 秒，列表不会先闪成已结束；续跑没来到点熄灭，
   关闭任务进程立即熄灭。主进程在任务表变化、回合收尾和回退提交（`maker-orchestration/rewind.ts`，
   关闭旧 Query 时 agent 同步清表）后读 `Session.listBackgroundTasks()`，不靠事件配对（Query 换代

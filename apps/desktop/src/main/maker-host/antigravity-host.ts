@@ -7,7 +7,7 @@ import { activeOwnerScopeKey, getActiveAppSession, isAppSessionBoundaryPending, 
 import { AntigravityAgent, antigravityNativeResumeId, isAntigravitySubscriptionModel, probeAntigravityRuntime } from '@cindy/maker-core/agents/antigravity';
 import { spawnAcp } from '@cindy/maker-core/agents/antigravity-transport';
 import type { AgentDeps } from '@cindy/maker-core';
-import { antigravitySubscriptionArgs, assertAntigravityGenerationAllowed, assertAntigravitySubscriptionSettings } from './antigravity-policy.js';
+import { antigravitySubscriptionArgs, assertAntigravityGenerationAllowed, assertAntigravitySubscriptionSettings, installAntigravityScheduleHook } from './antigravity-policy.js';
 import { ANTIGRAVITY_ACCOUNT_BUSY, type AntigravityAccountsView } from '../../shared/antigravityAccounts.js';
 import type { SubscriptionCodexUsageBucket } from '../../shared/subscriptionAccounts.js';
 import { readAntigravityToken, createAntigravityUsageReader } from './antigravity-usage.js';
@@ -269,7 +269,13 @@ function createAntigravityAgent(
         checkPolicy(binding, !assertQuotaBinding);
         if (stableSession) assertProfileIdentity(readConnection(), binding.id);
         assertVerifiedAntigravityBinary(binding.binary);
-        const transport = spawnAcp(binding.binary, antigravitySubscriptionArgs(geminiHome(binding.id), opts?.permissionMode, !!tools?.mcpServers.length),
+        const geminiDir = geminiHome(binding.id);
+        if (stableSession) {
+          const hookDir = path.join(geminiDir, 'config');
+          ownerDirectory(hookDir, true);
+          installAntigravityScheduleHook(path.join(hookDir, 'hooks.json'));
+        }
+        const transport = spawnAcp(binding.binary, antigravitySubscriptionArgs(geminiDir, opts?.permissionMode, !!tools?.mcpServers.length),
           cwd, { profileStorage: binding.id !== LEGACY_PROFILE, httpsProxy });
         let observingLateExit = false;
         const tracked = { ...transport, async close() {
