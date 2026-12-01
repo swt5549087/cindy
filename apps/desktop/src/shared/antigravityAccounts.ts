@@ -28,7 +28,7 @@ export interface AntigravityAccountsView {
 /** Google supplies the model group in its display name. The bucket ID can be an index. */
 export function preferredAntigravityBuckets(buckets: readonly SubscriptionCodexUsageBucket[]) {
   const gemini = buckets.filter(bucket => /\bgemini\b/i.test(bucket.limitName ?? ''));
-  return gemini.length > 0 ? gemini : buckets;
+  return gemini.length > 0 ? gemini : buckets.filter(bucket => !/\b(?:claude|gpt)\b/i.test(bucket.limitName ?? ''));
 }
 
 type AntigravityQuotaWindow = NonNullable<SubscriptionCodexUsageBucket['primary']> & { usedPercent: number };

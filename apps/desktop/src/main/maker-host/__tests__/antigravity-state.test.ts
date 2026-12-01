@@ -64,7 +64,7 @@ describe('Google quota projection', () => {
       const renew = vi.fn(async () => { writeToken(600_000); });
       const fetcher = vi.fn<typeof fetch>()
         .mockResolvedValueOnce(Response.json({ cloudaicompanionProject: 'test-project' }))
-        .mockResolvedValueOnce(Response.json({ groups: [{ buckets: [{ window: 'weekly', remainingFraction: 0.75 }] }] }));
+        .mockResolvedValueOnce(Response.json({ groups: [{ displayName: 'Gemini Models', buckets: [{ window: 'weekly', remainingFraction: 0.75 }] }] }));
       const read = createAntigravityUsageReader(fetcher, { renew });
       const signal = new AbortController().signal;
       const latest = await Promise.all([read(tokenPath, 1, signal, () => {}), read(tokenPath, 1, signal, () => {})]);
@@ -131,6 +131,83 @@ describe('Google quota projection', () => {
     }
   });
 
+  // Unit: the reader must keep Gemini usage visible when Google supplies only
+  // other groups or an empty summary. Existing coverage always gets Gemini from
+  // the summary, so it cannot catch a missing fallback or a mixed-family result.
+  it.each([false, true])('reads Gemini model buckets when the summary has a Claude group: %s', async (hasClaude) => {
+    const directory = mkdtempSync(join(tmpdir(), 'cindy-test-google-model-quota-'));
+    const tokenPath = join(directory, 'antigravity-oauth-token');
+    const now = Date.now();
+    const shortReset = new Date(now + 3_600_000).toISOString();
+    const longReset = new Date(now + 2 * 86_400_000).toISOString();
+    try {
+      writeFileSync(tokenPath, JSON.stringify({
+        token: { access_token: 'fixture-access', expiry: new Date(now + 600_000).toISOString() },
+      }), { mode: 0o600 });
+      const fetcher = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ cloudaicompanionProject: 'test-project' }))
+        .mockResolvedValueOnce(Response.json({ groups: hasClaude ? [{
+          displayName: 'Claude and GPT models',
+          buckets: [{ window: 'session', remainingFraction: 0.5, resetTime: shortReset }],
+        }] : [] }))
+        .mockResolvedValueOnce(Response.json({ buckets: [
+          { modelId: 'gemini-pro', remainingFraction: 0.75, resetTime: shortReset },
+          { modelId: 'gemini-flash', remainingFraction: 0.5, resetTime: shortReset },
+          { modelId: 'gemini-pro', remainingFraction: 0.25, resetTime: longReset },
+          { modelId: 'claude-sonnet', remainingFraction: 0, resetTime: shortReset },
+          { modelId: 'gpt-oss', remainingFraction: 0, resetTime: longReset },
+          { modelId: 'gemini-expired', remainingFraction: 0, resetTime: new Date(now - 1000).toISOString() },
+        ] }));
+      const report = vi.fn();
+      const read = createAntigravityUsageReader(fetcher, { report });
+      const result = await read(tokenPath, 1, new AbortController().signal, () => {});
+      expect(result).toHaveLength(hasClaude ? 2 : 1);
+      expect(result.at(-1)).toMatchObject({ limitName: 'Gemini Models',
+        primary: { usedPercent: 50, windowMinutes: 300, resetsAt: Math.floor(Date.parse(shortReset) / 1000) },
+        secondary: { usedPercent: 75, windowMinutes: 10_080, resetsAt: Math.floor(Date.parse(longReset) / 1000) },
+      });
+      if (hasClaude) expect(result[0]).toMatchObject({ limitName: 'Claude and GPT models', primary: { usedPercent: 50 } });
+      expect(fetcher).toHaveBeenNthCalledWith(3,
+        'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota',
+        expect.objectContaining({ body: JSON.stringify({ project: 'test-project' }), method: 'POST',
+          headers: expect.objectContaining({ Authorization: 'Bearer fixture-access' }),
+          redirect: 'error', signal: expect.any(AbortSignal) }),
+        expect.any(Function));
+      expect(report).not.toHaveBeenCalled();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  // Unit: a failed model request must preserve the usable summary. Existing
+  // error coverage only fails the summary itself, where no fresh data exists.
+  it('preserves the Claude summary and reports only the status when model quota fails', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'cindy-test-google-partial-quota-'));
+    const tokenPath = join(directory, 'antigravity-oauth-token');
+    try {
+      writeFileSync(tokenPath, JSON.stringify({
+        token: { access_token: 'fixture-access', expiry: new Date(Date.now() + 600_000).toISOString() },
+      }), { mode: 0o600 });
+      const fetcher = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ cloudaicompanionProject: 'test-project' }))
+        .mockResolvedValueOnce(Response.json({ groups: [{
+          displayName: 'Claude and GPT models', buckets: [{ window: 'weekly', remainingFraction: 0.75 }],
+        }] }))
+        .mockResolvedValueOnce(new Response('sensitive-response', { status: 503 }));
+      const report = vi.fn();
+      const read = createAntigravityUsageReader(fetcher, { report });
+      const signal = new AbortController().signal;
+      const result = await read(tokenPath, 1, signal, () => {});
+      expect(result).toMatchObject([{ limitName: 'Claude and GPT models', secondary: { usedPercent: 25 } }]);
+      expect(summarizeAntigravityQuota(result, Date.now())).toEqual({ primary: null, secondary: null });
+      expect(await read(tokenPath, 1, signal, () => {})).toEqual(result);
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      expect(report.mock.calls).toEqual([[{ reason: 'http', stage: 'read-model-quota', status: 503 }]]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   // Unit: the tray lost last-good values on a single failed request. A 429, malformed
   // response or thrown transport error must not erase a still-live window or leak detail.
   it('keeps only still-live history and retries with scrubbed diagnostics', async () => {
@@ -153,6 +230,7 @@ describe('Google quota projection', () => {
         .mockRejectedValueOnce(new Error('proxy contains secret-proxy'))
         .mockResolvedValueOnce(project()).mockResolvedValueOnce(new Response('secret-response', { status: 429, headers: { 'retry-after': '20' } }))
         .mockResolvedValueOnce(project()).mockResolvedValueOnce(Response.json({ secret: 'secret-response' }))
+        .mockResolvedValueOnce(Response.json({ buckets: [] }))
         .mockResolvedValueOnce(project()).mockResolvedValueOnce(quota());
       const report = vi.fn();
       const read = createAntigravityUsageReader(fetcher, { report });
@@ -181,7 +259,7 @@ describe('Google quota projection', () => {
       expect(report.mock.calls).toEqual([
         [{ reason: 'network-or-proxy', stage: 'load-project' }],
         [{ reason: 'http', stage: 'read-quota', status: 429 }],
-        [{ reason: 'missing-fields', stage: 'read-quota' }],
+        [{ reason: 'missing-fields', stage: 'read-model-quota' }],
       ]);
       fetcher.mockRejectedValueOnce(new Error('offline'));
       expect(await refresh(2)).toEqual([]);

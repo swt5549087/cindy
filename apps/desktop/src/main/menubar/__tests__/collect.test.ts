@@ -1004,13 +1004,13 @@ it.each(['mixed', 'claude-only', 'expired-gemini'] as const)('projects Antigravi
   });
   const summary = source.windows.filter(w => w.kind !== 'scoped');
   expect(summary.map(w => [w.kind, w.usedPercent, w.windowMinutes])).toEqual(
-    mode === 'expired-gemini' ? [] : [
-      ['session', mode === 'mixed' ? 25 : 50, 300],
-      ['week', mode === 'mixed' ? 40 : 60, 10_080],
-    ],
+    mode === 'mixed' ? [
+      ['session', 25, 300],
+      ['week', 40, 10_080],
+    ] : [],
   );
   expect(source.windows.filter(w => w.kind === 'scoped').map(w => w.label)).toEqual(
-    mode === 'mixed' ? ['Claude Models', 'Gemini Models'] : mode === 'expired-gemini' ? ['Claude Models'] : [],
+    mode === 'mixed' ? ['Claude Models', 'Gemini Models'] : ['Claude Models'],
   );
 });
 

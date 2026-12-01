@@ -169,18 +169,13 @@ function matchAntigravityBucketForModel(
   nowMs: number,
 ) {
   if (buckets.length === 0) return null;
-  if (buckets.length === 1) return buckets[0]!;
   const id = modelId.toLowerCase();
-  const byName = (pattern: RegExp) => buckets.find((bucket) => bucket.limitName && pattern.test(bucket.limitName));
-  if (id.includes('claude')) {
-    const matched = byName(/claude/i);
-    if (matched) return matched;
-  }
-  if (id.includes('gpt')) {
-    const matched = byName(/gpt/i);
-    if (matched) return matched;
-  }
+  const unnamed = buckets.find(bucket => !bucket.limitName);
+  const byName = (pattern: RegExp) => buckets.find(bucket => pattern.test(bucket.limitName ?? ''));
+  if (id.includes('claude')) return byName(/\bclaude\b/i) ?? unnamed ?? null;
+  if (id.includes('gpt')) return byName(/\bgpt\b/i) ?? unnamed ?? null;
   const preferred = preferredAntigravityBuckets(buckets);
+  if (!preferred.length) return null;
   if (id.includes('gemini')) {
     const variant = /\b(flash|pro|ultra)\b/.exec(id)?.[1];
     if (variant) {

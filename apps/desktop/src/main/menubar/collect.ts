@@ -966,7 +966,7 @@ export function antigravitySource(
   const windows: MenubarWindowInput[] = [
     ...(sessionWindow ? [{ ...sessionWindow, kind: 'session' as const }] : []),
     ...(weekWindow ? [{ ...weekWindow, kind: 'week' as const }] : []),
-    ...(buckets.length > 1 ? scopedWindows : []),
+    ...(buckets.length > 1 || (!sessionWindow && !weekWindow) ? scopedWindows : []),
   ];
   const accountKeys: string[] = [];
   if (identity) accountKeys.push(`gemini:identity:${identity.toLowerCase()}`);

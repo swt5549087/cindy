@@ -3,6 +3,9 @@ import type { SubscriptionCodexUsageBucket } from '../../shared/subscriptionAcco
 
 const LOAD_URL = 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
 const QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+const MODEL_QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota';
+const SESSION_WINDOW_MINUTES = 300;
+const WEEKLY_WINDOW_MINUTES = 10_080;
 const MAX_TOKEN_FILE_BYTES = 32 * 1024;
 const CACHE_MS = 3 * 60_000;
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
@@ -63,7 +66,7 @@ export function parseAntigravityQuota(raw: unknown, now: number): SubscriptionCo
       const fraction = bucket.remainingFraction ?? (Number.isFinite(reset) && bucket.remainingAmount === undefined ? 0 : null);
       if (typeof fraction !== 'number' || !Number.isFinite(fraction) || fraction < 0 || fraction > 1) continue;
       const window = {
-        usedPercent: 100 - fraction * 100, windowMinutes: weekly ? 10_080 : 300,
+        usedPercent: 100 - fraction * 100, windowMinutes: weekly ? WEEKLY_WINDOW_MINUTES : SESSION_WINDOW_MINUTES,
         resetsAt: Number.isFinite(reset) ? Math.floor(reset / 1000) : null,
       };
       if (weekly) {
@@ -79,7 +82,32 @@ export function parseAntigravityQuota(raw: unknown, now: number): SubscriptionCo
   });
 }
 
-type Stage = 'load-project' | 'read-quota';
+function hasGeminiGroup(raw: unknown): boolean {
+  const { groups } = record(raw);
+  return Array.isArray(groups) && groups.some(value => {
+    const { displayName } = record(value);
+    return typeof displayName === 'string' && /\bgemini\b/i.test(displayName);
+  });
+}
+
+function parseGeminiModelQuota(raw: unknown, now: number): SubscriptionCodexUsageBucket | undefined {
+  const { buckets } = record(raw);
+  if (!Array.isArray(buckets)) return undefined;
+  const models = buckets.flatMap(value => {
+    const bucket = record(value);
+    if (typeof bucket.modelId !== 'string' || !bucket.modelId.startsWith('gemini-')) return [];
+    const reset = typeof bucket.resetTime === 'string' ? Date.parse(bucket.resetTime) : NaN;
+    const remainingMs = reset - now;
+    if (!Number.isFinite(remainingMs) || remainingMs <= 0 || remainingMs > WEEKLY_WINDOW_MINUTES * 60_000) return [];
+    // The model endpoint only supplies a reset time. A reset beyond five
+    // hours cannot be a session window; shorter unlabeled resets are estimates.
+    return [{ ...bucket, window: remainingMs > SESSION_WINDOW_MINUTES * 60_000 ? 'weekly' : 'session' }];
+  });
+  const [group] = parseAntigravityQuota({ groups: [{ displayName: 'Gemini Models', buckets: models }] }, now);
+  return group && { ...group, limitId: 'gemini-models' };
+}
+
+type Stage = 'load-project' | 'read-quota' | 'read-model-quota';
 type Diagnostic =
   | { reason: 'token-expiring' | 'token-unavailable' | 'renewal-failed' | 'token-not-renewed' }
   | { reason: 'network-or-proxy' | 'timeout' | 'invalid-json' | 'missing-fields'; stage: Stage }
@@ -213,20 +241,32 @@ export function createAntigravityUsageReader(fetcher: QuotaFetcher = fetch, {
           const quotaResponse = await request('read-quota', QUOTA_URL, { project });
           if (quotaResponse === null) return null;
           assertToken();
-          const buckets = parseAntigravityQuota(quotaResponse, Date.now());
-          return buckets.length ? buckets : fail({ reason: 'missing-fields', stage: 'read-quota' });
+          const now = Date.now();
+          const buckets = parseAntigravityQuota(quotaResponse, now);
+          if (hasGeminiGroup(quotaResponse)) {
+            return buckets.length ? buckets : fail({ reason: 'missing-fields', stage: 'read-quota' });
+          }
+
+          const modelResponse = await request('read-model-quota', MODEL_QUOTA_URL, { project });
+          assertToken();
+          if (modelResponse !== null) {
+            const gemini = parseGeminiModelQuota(modelResponse, Date.now());
+            if (gemini) return [...buckets, gemini];
+            fail({ reason: 'missing-fields', stage: 'read-model-quota' });
+          }
+          return buckets.length ? buckets : null;
         };
         const buckets = await readQuota().catch(error => {
           if (error === TOKEN_CHANGED) return null;
           throw error;
         });
         assertActive();
+        entry.serverRetryUntil = retryAfter;
         if (buckets) {
           entry.latest = { fileVersion: token.fileVersion, until: Date.now() + CACHE_MS, buckets };
           entry.retry = undefined;
         } else {
           entry.retry = { fileVersion: token.fileVersion, until: Date.now() + FAILURE_RETRY_MS };
-          entry.serverRetryUntil = retryAfter;
         }
       }).finally(() => { entry.inFlight = undefined; });
     }
